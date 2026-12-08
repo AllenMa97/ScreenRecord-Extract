@@ -17,7 +17,8 @@ from collections import OrderedDict
 from typing import List
 
 from src.bubble_merger import (absorb_wrap_tail_leftovers, classify_side,
-                               classify_side_line, drop_system_prompts,
+                               classify_side_line,
+                               drop_out_of_bubble_lines, drop_system_prompts,
                                drop_ui_chrome, merge_wrapped_lines)
 from src.data_types import TrackedLine, TextLine
 from src.llm_client import LlmClient
@@ -42,6 +43,8 @@ class ContentAssembler:
         self._gaps: List[dict] = []
         self._roi_width: int = 0
         self._frame_provider = None   # 气泡像素验证用帧提供器
+        self._bubble_provider = None  # 气泡框方向提示(None=未启用)
+        self._bubble_frame_provider = None  # fid -> [(bbox, side)] 气泡布局
 
     def set_roi_width(self, width: int) -> None:
         """设置ROI宽度(聊天收发定位用)"""
@@ -60,6 +63,34 @@ class ContentAssembler:
         """
         self._frame_provider = self._cached_provider(provider)
         self._llm.set_frame_provider(self._frame_provider)
+
+    def set_bubble_provider(self, provider) -> None:
+        """设置气泡框方向提示回调: provider(line) -> "收"/"发"/""。
+
+        仅在像素证据与几何留白都判不出方向时使用, 不会覆盖已有可靠证据。
+        """
+        self._bubble_provider = provider
+        self._llm.set_bubble_provider(provider)
+
+    def set_bubble_frame_provider(self, provider) -> None:
+        """设置按帧号取该帧全部气泡框的回调: provider(fid) -> [(bbox, side)]。
+
+        用于剔除"帧内有气泡布局、但自身不在任何气泡内"的居中系统提示。
+        """
+        self._bubble_frame_provider = provider
+
+    def _side_for_line(self, line) -> str:
+        # 气泡框(尤其YOLO)比填充色/留白更可靠, 有提示时优先采用
+        if self._bubble_provider is not None:
+            try:
+                side = self._bubble_provider(line)
+                if side:
+                    return side
+            except Exception:
+                pass
+        return classify_side_line(
+            line, self._roi_width, self._center_margin,
+            self._chat_enabled, self._frame_provider)
 
     def _cached_provider(self, provider):
         """给原始帧提供器加LRU缓存(小容量, 同屏帧复用即可)"""
@@ -136,12 +167,22 @@ class ContentAssembler:
                              extra={"dropped": len(chrome_dropped),
                                     "texts": chrome_dropped})
 
+        # 框外居中行过滤(气泡布局已知时): 平台提示没有气泡框, 关键词表覆盖
+        # 不到的措辞会散成假消息; 只删"帧内>=2个气泡 + 中心不在框内 + 判不出
+        # 收发"的行, 保守取向见 drop_out_of_bubble_lines。
+        self._all_tracked, outside_dropped = drop_out_of_bubble_lines(
+            self._all_tracked, self._bubble_frame_provider,
+            self._roi_width, self._center_margin, self._chat_enabled,
+            self._frame_provider)
+        if outside_dropped:
+            self._logger.log("content_assembler", "out_of_bubble_filter",
+                             f"框外居中行过滤: 剔除{outside_dropped}条无气泡"
+                             f"系统提示", extra={"dropped": outside_dropped})
+
         # 气泡内换行合并(CV侧几何方案, 先于LLM): 一条长消息被界面自动换行后,
         # OCR返回多行, 若不合并会被拆成多条语义不完整的结果并带偏后续消息的
         # 合并/时间/归属。几何合并独立于LLM, 两条组装路径统一受益。
-        side_fn = lambda line: classify_side_line(   # noqa: E731
-            line, self._roi_width, self._center_margin,
-            self._chat_enabled, self._frame_provider)
+        side_fn = self._side_for_line  # noqa: E731
         merged, merged_count = merge_wrapped_lines(
             self._all_tracked, side_fn, self._frame_provider)
         if merged_count:

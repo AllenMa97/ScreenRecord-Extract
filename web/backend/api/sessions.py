@@ -138,8 +138,9 @@ def get_voice_audio(sid: str, name: str):
 # ----------------------------------------------------------------------
 @router.post("/{sid}/extract")
 def start_extract(sid: str, ocr_mode: Optional[str] = Query(
-        default="api", description="OCR模式: api/mock/local")):
-    """启动提取任务(默认真实OCR) / Start extraction task (real OCR by default)."""
+        default=None,
+        description="OCR模式: api/mock/local/local_http; 不传则用config.yaml")):
+    """启动提取任务(不传ocr_mode时使用config.yaml配置) / Start extraction."""
     _get_meta(sid)
     if ocr_mode and ocr_mode not in web_config.OCR_MODES:
         raise HTTPException(400, f"未知OCR模式: {ocr_mode}")

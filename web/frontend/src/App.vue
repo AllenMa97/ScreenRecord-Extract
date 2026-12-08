@@ -4,7 +4,7 @@
       <div class="header-brand">
         <el-icon :size="26"><Monitor /></el-icon>
         <div class="brand-text">
-          <div class="brand-title">手机录屏内容提取 · 演示平台</div>
+          <div class="brand-title">Video Chat Record Extraction</div>
           <div class="brand-sub">自适应抽帧 → OCR → 去重 → 聊天记录结构化汇总</div>
         </div>
       </div>

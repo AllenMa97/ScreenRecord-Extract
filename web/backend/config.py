@@ -30,7 +30,7 @@ MAX_UPLOAD_MB = 1024            # 1GB, 内部演示用 / internal demo
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 
 # 支持的OCR模式(演示/测试) / OCR modes (demo/test)
-OCR_MODES = {"api", "mock", "local"}
+OCR_MODES = {"api", "mock", "local", "local_http"}
 
 # 会话状态 / Session status
 STATUS_UPLOADING = "uploading"

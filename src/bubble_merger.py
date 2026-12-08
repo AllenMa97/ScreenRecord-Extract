@@ -415,6 +415,57 @@ def is_centered_system_prompt(text: str, bbox, roi_width: int,
     return len(t) <= _SYS_MAX_LEN
 
 
+def drop_out_of_bubble_lines(lines: List[TrackedLine], frame_bubbles,
+                             roi_width: int, center_margin: int = 20,
+                             chat_enabled: bool = True,
+                             frame_provider=None
+                             ) -> Tuple[List[TrackedLine], int]:
+    """剔除"帧内有气泡布局、但自身不在任何气泡内且判不出收发"的行。
+
+    对应 AiServer 解析链路的原则: 消息必须挂在一个气泡框上, 框外的行不进入
+    任何消息。居中的平台提示(防诈骗/亲密度等)没有气泡框, 若不按此规则过滤,
+    关键词表没覆盖到的措辞会散成多条假消息。
+
+    保守三条件, 只删高置信度的"框外居中行":
+      1. 该行首帧的气泡数 >= 2(单框/零框不足以证明布局完整, YOLO 召回有限);
+      2. 行中心不在任何气泡框内;
+      3. 像素 + 几何都判不出收发(classify_side_line 返回 "")。
+    时间分隔条一律保留(消息时间关联需要它们), 宽行(气泡折行)通常判得出方向
+    或落在气泡内, 不受影响。
+
+    返回 (保留行, 剔除数)。
+    """
+    if not lines or frame_bubbles is None or roi_width <= 0:
+        return list(lines), 0
+    kept: List[TrackedLine] = []
+    dropped = 0
+    for line in lines:
+        text = (line.text or "").strip()
+        if not text or STAMP_RE.fullmatch(text):
+            kept.append(line)
+            continue
+        try:
+            bubbles = frame_bubbles(int(line.first_seen_frame or 0)) or []
+        except Exception:
+            bubbles = []
+        if len(bubbles) < 2:
+            kept.append(line)
+            continue
+        x1, y1, x2, y2 = _pos(line)
+        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        inside = any(bb[0] <= cx <= bb[2] and bb[1] <= cy <= bb[3]
+                     for bb, *_ in bubbles if bb and len(bb) >= 4)
+        if inside:
+            kept.append(line)
+            continue
+        if classify_side_line(line, roi_width, center_margin,
+                              chat_enabled, frame_provider):
+            kept.append(line)
+            continue
+        dropped += 1
+    return kept, dropped
+
+
 def drop_system_prompts(lines: List[TrackedLine], roi_width: int,
                         center_margin: int = 20, chat_enabled: bool = True
                         ) -> Tuple[List[TrackedLine], int]:

@@ -65,6 +65,10 @@ class Config:
         return self._data.get("ocr", {})
 
     @property
+    def bubble_detector(self) -> dict:
+        return self._data.get("bubble_detector", {})
+
+    @property
     def text_tracker(self) -> dict:
         return self._data.get("text_tracker", {})
 

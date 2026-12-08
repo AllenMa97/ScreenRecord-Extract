@@ -94,7 +94,7 @@ def main() -> None:
     args = parser.parse_args()
 
     print("=" * 56)
-    print("手机录屏内容提取 - 演示服务 / Screen-Recorder Extraction Demo")
+    print("Video Chat Record Extraction - Demo Service")
     print(f"访问 / open: http://{args.host}:{args.port}")
     print("=" * 56)
 

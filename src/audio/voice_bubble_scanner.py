@@ -16,6 +16,7 @@ import bisect
 import logging
 import os
 import statistics
+import time
 from collections import Counter
 from typing import List, Optional, Tuple
 
@@ -73,18 +74,33 @@ def probe_media_duration(video_path: str) -> Optional[float]:
     return frames / fps
 
 
+# 任务式元素检测的键偏移: 扫描帧号与主流水线帧号会重叠, 加偏移避免串结果。
+# Job key offset: scan frame ids overlap pipeline frame ids; offset avoids mixing.
+_SCAN_JOB_KEY_BASE = 10_000_000
+
+
 class VoiceBubbleScanner:
     """对视频做抽样扫描, 产生语音气泡"出现事件"时间线。"""
 
     def __init__(self, roi_box: ROI_TYPE, voice_threshold: float = 0.55,
                  sample_interval_s: float = 0.2, min_bubble_ms: int = 0,
-                 expire_s: float = 2.0, merge_window_s: float = 1.2):
+                 expire_s: float = 2.0, merge_window_s: float = 1.2,
+                 element_detector=None, element_interval_s: float = 0.4,
+                 element_jobs=None, element_wait_s: float = 30.0):
         self._roi_box = roi_box
         self._voice_threshold = voice_threshold
         self._interval = sample_interval_s
         self._min_bubble_ms = min_bubble_ms
         self._expire_s = expire_s
         self._merge_window_s = merge_window_s
+        # 元素模型(Voice 类)检测器: None=只用视觉波形检测
+        self._element = element_detector
+        self._element_interval = max(0.0, float(element_interval_s))
+        self._last_element_ts = float("-inf")
+        # 任务式批量预取: 逐帧同步调元素模型(实测约150ms/次)会拖慢第二遍扫描;
+        # 扫描时先提交、扫描结束后按帧序取结果合并, 未就绪则只用视觉候选。
+        self._jobs = element_jobs
+        self._element_wait = max(0.0, float(element_wait_s))
         self._active: List[VoiceBubbleState] = []
         # 静止帧上的**逐帧原始检测**(不做跨帧身份合并): [(t, box, side, voice_score,
         # hue_std)]。跨帧身份跟踪在快速滚动时会把"上一只已移出屏的气泡"错认成
@@ -97,11 +113,12 @@ class VoiceBubbleScanner:
         # 滚动(见 `report_merge.build_scroll_curve`), 该曲线作为其可信度兜底。
         self.scroll_curve: List[Tuple[float, float]] = []
 
-    def scan(self, video_path: str, progress=None) -> List[VoiceEvent]:
+    def scan(self, video_path: str, progress=None,
+             cancel_event=None) -> List[VoiceEvent]:
         """扫描视频, 返回语音气泡出现事件(list[VoiceEvent], 按时间排序)。
 
         同一气泡持续多帧: 只在其"首次出现"或"方向变化"时发射事件,
-        避免一帧一个事件刷屏。
+        避免一帧一个事件刷屏。cancel_event 置位时尽快返回已收集结果。
         """
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
@@ -111,6 +128,7 @@ class VoiceBubbleScanner:
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
         frame_skip = max(1, int(round(self._interval * fps)))
         events: List[VoiceEvent] = []
+        frames_pending: List[Tuple[float, bool, list, Optional[int]]] = []
         self._active = []
         self.static_observations = []
         self.scroll_curve = []
@@ -124,12 +142,18 @@ class VoiceBubbleScanner:
         prev_gray = None
         pc_win = None
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            if fid % frame_skip != 0:
+                # 跳过帧只需推进解码位置: grab 不做 BGR 转换/取帧, 省一次
+                # 整帧转换与内存拷贝; 帧号/时间戳都按 fid 计算, 结果不变。
+                if not cap.grab():
+                    break
+                fid += 1
+                continue
             ok, frame = cap.read()
             if not ok:
                 break
-            if fid % frame_skip != 0:
-                fid += 1
-                continue
             ts = fid / fps
             roi_bgr = frame[y:y + h, x:x + w]
             # 屏幕是否静止: 相位相关给出帧级纵向运动, 只用来**分类**当前帧是否
@@ -182,13 +206,100 @@ class VoiceBubbleScanner:
                 bx = VoiceBubble(x + b.x, y + b.y, b.w, b.h, b.side,
                                  b.confidence, b.voice_score)
                 cands.append(bx)
-            self._update_active(cands, ts, events, progress, is_static=is_static)
+            # 元素模型 Voice 补充: 只在静止帧、按间隔抽样调用, 与视觉候选按
+            # IoU 去重后并入(视觉覆盖多皮肤, 模型召回/置信度更稳)。
+            # 任务式模式下先提交不等结果(扫描结束后按帧序合并), 避免逐帧同步
+            # HTTP 把第二遍扫描拖慢; 未启用任务时保持原来的同步检测。
+            job_key = None
+            if (self._element is not None and is_static
+                    and ts - self._last_element_ts >= self._element_interval):
+                self._last_element_ts = ts
+                if self._jobs is not None:
+                    job_key = _SCAN_JOB_KEY_BASE + fid
+                    self._jobs.submit(job_key, roi_bgr)
+                else:
+                    self._merge_element_voice(cands, roi_bgr, x, y, w, h, ts)
+            if self._jobs is not None:
+                # 统一延后到扫描结束: 元素结果需要整批任务完成, 逐帧块等反而慢
+                frames_pending.append((ts, is_static, cands, job_key))
+            else:
+                self._update_active(cands, ts, events, progress,
+                                    is_static=is_static)
             fid += 1
             if total and fid > total:
                 break
         cap.release()
+        # 任务式结果回填: 按原帧序合并元素模型 Voice 框并推进状态机, 保证事件
+        # 顺序与同步路径一致; 超出等待预算的帧只用视觉候选(召回略降不阻塞)。
+        if frames_pending:
+            deadline = time.time() + self._element_wait
+            for ts, is_static, cands, job_key in frames_pending:
+                if job_key is not None:
+                    remain = max(0.0, deadline - time.time())
+                    dets = (self._jobs.element_result(job_key, timeout=remain)
+                            if remain > 0 else None)
+                    if dets:
+                        self._merge_element_dets(cands, dets, x, y, w, h, ts)
+                self._update_active(cands, ts, events, progress,
+                                    is_static=is_static)
         events.sort(key=lambda e: e.timestamp)
         return self._dedup_events(events, merge_window_s=self._merge_window_s)
+
+    def _merge_element_voice(self, cands: List[VoiceBubble], roi_bgr,
+                             ox: int, oy: int, roi_w: int, roi_h: int,
+                             ts: float) -> None:
+        """同步路径: 调元素模型检测 Voice 后并入候选。"""
+        try:
+            dets = self._element.detect(roi_bgr, classes=("Voice",))
+        except Exception:
+            return
+        self._merge_element_dets(cands, dets, ox, oy, roi_w, roi_h, ts)
+
+    def _merge_element_dets(self, cands: List[VoiceBubble], dets,
+                            ox: int, oy: int, roi_w: int, roi_h: int,
+                            ts: float) -> None:
+        """把元素模型检出的 Voice 框并入候选(与视觉框按 IoU 去重)。
+
+        Voice 框与聊天气泡几乎重合(实测模型框≈气泡框), 故 IoU>=0.4 视为同一
+        条语音; 重合时保留视觉框几何, 方向/置信度取两者更强的一方。
+        任务式结果含全部类别, 这里只取 Voice。
+        """
+        for d in dets or []:
+            if str(getattr(d, "cls", "")) != "Voice":
+                continue
+            x1, y1, x2, y2 = d.bbox
+            bw, bh = x2 - x1, y2 - y1
+            if bw <= 0 or bh <= 0:
+                continue
+            side = "发" if (x1 + x2) / 2.0 > roi_w / 2.0 else "收"
+            vb = VoiceBubble(ox + x1, oy + y1, bw, bh, side,
+                             float(d.confidence), float(d.confidence))
+            merged = False
+            for i, c in enumerate(cands):
+                ix = max(0, min(c.x + c.w, vb.x + vb.w) - max(c.x, vb.x))
+                iy = max(0, min(c.y + c.h, vb.y + vb.h) - max(c.y, vb.y))
+                inter = float(ix * iy)
+                union = float(c.w * c.h + vb.w * vb.h) - inter
+                if union > 0 and inter / union >= 0.4:
+                    cands[i] = VoiceBubble(
+                        c.x, c.y, c.w, c.h, vb.side,
+                        max(c.confidence, vb.confidence),
+                        max(c.voice_score, vb.voice_score))
+                    merged = True
+                    break
+            if merged:
+                continue
+            cands.append(vb)
+            # 静止帧的原始观测: 供文档坐标聚类重建气泡清单
+            if y1 >= 2 and y2 <= roi_h - 2:
+                self.static_observations.append({
+                    "t": ts,
+                    "box": (float(ox + x1), float(oy + y1),
+                            float(bw), float(bh)),
+                    "side": side,
+                    "voice_score": float(d.confidence),
+                    "confidence": float(d.confidence),
+                })
 
     def _dedup_events(self, events: List[VoiceEvent],
                       merge_window_s: float = 1.2,

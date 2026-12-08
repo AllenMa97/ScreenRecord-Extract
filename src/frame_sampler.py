@@ -14,7 +14,7 @@
   - static / scrolling / rapid 三态仅供日志观察, 不影响采样。
 """
 
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -36,6 +36,9 @@ class FrameData:
     roi_frame: np.ndarray                # ROI裁剪帧(原始分辨率), 仅对内容区域做OCR
     # ROI = Region of Interest (感兴趣区域): 剔除状态栏/导航栏后真正有内容的屏幕区域
     gray_small: np.ndarray               # 降采样灰度(用于计算)
+    # 去重专用灰度(160宽, 保持纵横比): 由采样器一次灰度转换顺带产出,
+    # 供视觉去重直接使用, 避免对全分辨率ROI重复cvtColor+resize。
+    gray_dedup: Optional[np.ndarray] = None
     mae_value: float = 0.0               # 帧间变化速度(MAE)
     sampling_state: str = "static"       # 采样状态: static/scrolling/rapid
     # 相位相关位移估计(算法级判态)
@@ -94,6 +97,14 @@ class FrameSampler:
         # 帧间变化速度历史(自适应窗口)
         self._velocity_window: deque = deque(maxlen=self._adapt_window)
         self._prev_gray_small: Optional[np.ndarray] = None
+
+        # OCR帧JPEG缓存: 后处理气泡像素验证按帧号回读原图时, 直接解码内存
+        # JPEG, 避免每次都 cap.set seek(H.264需从关键帧重解, 单次几十至几百ms)。
+        # 验证请求的帧都来自已OCR帧, 因此缓存OCR帧即可基本消除随机seek。
+        self._frame_cache: OrderedDict = OrderedDict()
+        self._frame_cache_bytes: int = 0
+        self._frame_cache_max_bytes: int = int(
+            config.get("verify_frame_cache_mb", 256)) * 1024 * 1024
 
         # 最近一次相位相关结果(供_build_frame读取)
         self._pc_last_dx: float = 0.0
@@ -155,6 +166,13 @@ class FrameSampler:
         在预热结束时会挪原点/改高度, 而跟踪行携带的 bbox 是裁图当时那一版 ROI
         的局部坐标, 用终版 ROI 裁会让预热期帧的 bbox 整体错位甚至越界。
         """
+        cached = self._frame_cache.get(frame_id)
+        if cached is not None:
+            self._frame_cache.move_to_end(frame_id)
+            frame = cv2.imdecode(np.frombuffer(cached, dtype=np.uint8),
+                                 cv2.IMREAD_COLOR)
+            if frame is not None:
+                return frame
         if self._cap is None or not self._cap.isOpened():
             return None
         video_index = self._id_to_video.get(frame_id, frame_id)
@@ -166,12 +184,48 @@ class FrameSampler:
             return None
         return self._get_roi_frame(frame, self._roi_history.get(frame_id))
 
-    def _compute_roi_gray_small(self, frame: np.ndarray) -> np.ndarray:
-        """裁剪ROI并降采样为灰度图"""
+    def cache_roi_frame(self, frame_id: int, roi_frame: np.ndarray,
+                        quality: int = 90) -> Optional[bytes]:
+        """缓存OCR帧的JPEG字节(按字节预算LRU), 供后处理像素验证免seek重解码。
+
+        返回同一份编码字节, 调用方可直接复用给 YOLO 任务, 避免重复 imencode。
+        """
+        if (self._frame_cache_max_bytes <= 0 or roi_frame is None
+                or not roi_frame.size):
+            return None
+        ok, buf = cv2.imencode(".jpg", roi_frame,
+                               [cv2.IMWRITE_JPEG_QUALITY, quality])
+        if not ok:
+            return None
+        data = buf.tobytes()
+        old = self._frame_cache.pop(frame_id, None)
+        if old is not None:
+            self._frame_cache_bytes -= len(old)
+        self._frame_cache[frame_id] = data
+        self._frame_cache_bytes += len(data)
+        while (self._frame_cache_bytes > self._frame_cache_max_bytes
+               and self._frame_cache):
+            _, evicted = self._frame_cache.popitem(last=False)
+            self._frame_cache_bytes -= len(evicted)
+        return data
+
+    def _compute_roi_grays(self, frame: np.ndarray
+                           ) -> Tuple[np.ndarray, np.ndarray]:
+        """一次灰度转换产出两份降采样灰度: (计算用, 去重用)。
+
+        去重灰度与 VisualDedup._prepare_gray 完全同构(160宽, 保持纵横比),
+        因此视觉去重可直接复用, 不再对全分辨率ROI重复cvtColor+resize。
+        """
         x, y, w, h = self._roi_box
         roi = frame[y:y + h, x:x + w]
         gray = to_gray(roi)
-        return resize_frame(gray, self._compute_w, self._compute_h)
+        small = resize_frame(gray, self._compute_w, self._compute_h)
+        if gray.shape[1] > self._compute_w:
+            dh = max(1, int(gray.shape[0] * (self._compute_w / gray.shape[1])))
+            dedup = resize_frame(gray, self._compute_w, dh)
+        else:
+            dedup = gray
+        return small, dedup
 
     def _get_roi_frame(self, frame: np.ndarray,
                        box: Optional[Tuple[int, int, int, int]] = None
@@ -265,7 +319,7 @@ class FrameSampler:
         current_time = self._frame_idx / self._fps
 
         # 帧间变化速度(与上一视频帧比较)
-        gray_small = self._compute_roi_gray_small(frame)
+        gray_small, gray_dedup = self._compute_roi_grays(frame)
         if self._prev_gray_small is None:
             velocity = 0.0
             pc_dx, pc_dy, pc_peak = 0.0, 0.0, 1.0
@@ -297,7 +351,8 @@ class FrameSampler:
                              f"连续{self._static_confirm_frames}帧静止, 进入快进",
                              frame_id=self._frame_id_counter + 1)
 
-        return self._build_frame(frame, velocity, current_time, gray_small)
+        return self._build_frame(frame, velocity, current_time, gray_small,
+                                 gray_dedup)
 
     def _fast_forward_frame(self) -> Optional[FrameData]:
         """快进采样: 跳帧解码, 与静止参考帧比较"""
@@ -318,7 +373,7 @@ class FrameSampler:
         self._frame_idx = int(round(self._cap.get(cv2.CAP_PROP_POS_FRAMES)))
         current_time = self._frame_idx / self._fps
 
-        gray_small = self._compute_roi_gray_small(frame)
+        gray_small, gray_dedup = self._compute_roi_grays(frame)
         if self._static_ref_gray is None:
             velocity = 0.0
             pc_dx, pc_dy, pc_peak = 0.0, 0.0, 1.0
@@ -355,11 +410,13 @@ class FrameSampler:
             self._step = min(int(self._step * 1.6), self._max_step)
 
         # 快进帧不进速度窗口(避免污染T1分布)
-        return self._build_frame(frame, velocity, current_time, gray_small)
+        return self._build_frame(frame, velocity, current_time, gray_small,
+                                 gray_dedup)
 
     def _build_frame(self, frame: np.ndarray, velocity: float,
                      current_time: float,
-                     gray_small: np.ndarray) -> FrameData:
+                     gray_small: np.ndarray,
+                     gray_dedup: np.ndarray) -> FrameData:
         """构造帧数据(公共)"""
         roi_frame = self._get_roi_frame(frame)
         self._frame_id_counter += 1
@@ -384,6 +441,7 @@ class FrameSampler:
             roi_box=self._roi_box,
             roi_frame=roi_frame,
             gray_small=gray_small,
+            gray_dedup=gray_dedup,
             mae_value=velocity,
             sampling_state=self._current_state,
             pc_dx=self._pc_last_dx,

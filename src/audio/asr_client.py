@@ -39,7 +39,8 @@ class AsrClient:
     def __init__(self, base_url: str, api_key: str, model: str = "sensevoice-small",
                  max_request_bytes: int = 16 * 1024 * 1024,
                  timeout: float = 600.0, max_retries: int = 3,
-                 retry_backoff: float = 2.0):
+                 retry_backoff: float = 2.0, mode: str = "openai",
+                 api_endpoint: str = ""):
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._model = model
@@ -48,6 +49,41 @@ class AsrClient:
         self._max_retries = max_retries
         self._retry_backoff = retry_backoff
         self._headers = {"Authorization": f"Bearer {api_key}"}
+        # "openai": POST {base_url}/audio/transcriptions (multipart)
+        # "local_http": POST api_endpoint {"wav_path": "本机绝对路径"}
+        self._mode = mode
+        self._api_endpoint = api_endpoint
+
+    def _transcribe_local(self, wav_bytes: bytes) -> str:
+        """本地ASR服务: 音频先落盘, 按本机绝对路径请求。
+
+        契约: POST /api/v1/asr/transcribe {"wav_path": "..."}
+              → {"code": 200, "data": {"text": "..."}}
+        """
+        import os
+        import tempfile
+
+        fd, path = tempfile.mkstemp(prefix="asr_seg_", suffix=".wav")
+        os.close(fd)
+        try:
+            with open(path, "wb") as f:
+                f.write(wav_bytes)
+            resp = requests.post(self._api_endpoint,
+                                 json={"wav_path": path},
+                                 timeout=self._timeout)
+            resp.raise_for_status()
+            payload = resp.json()
+            code = payload.get("code", 0)
+            if str(code) != "200":
+                raise AsrError(
+                    f"ASR失败: {payload.get('msg') or payload}")
+            data = payload.get("data") or {}
+            return (data.get("text") or "").strip()
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
     def _transcribe_bytes(self, wav_bytes: bytes) -> str:
         """上传一段 wav bytes, 返回原始文本。带重试与退避。"""
@@ -57,6 +93,8 @@ class AsrClient:
                 f"分段过大: {len(wav_bytes)}B > 上限 {self.max_request_bytes}B, "
                 f"需减小分片 / chunk too large"
             )
+        if self._mode == "local_http":
+            return self._transcribe_local(wav_bytes)
         url = f"{self._base_url}/audio/transcriptions"
         last_exc = None
         for attempt in range(1, self._max_retries + 1):
@@ -145,8 +183,15 @@ class AsrClient:
                               events=events, confidence=1.0)
 
     def check_status(self) -> bool:
-        """探测服务与模型是否可用(GET /v1/models)。"""
+        """探测服务与模型是否可用。"""
         try:
+            if self._mode == "local_http":
+                url = self._api_endpoint.rsplit("/", 1)[0] + "/status"
+                r = requests.get(url, timeout=10)
+                if not r.ok:
+                    return False
+                data = (r.json() or {}).get("data") or {}
+                return bool(data.get("model_loaded", True))
             r = requests.get(f"{self._base_url}/models",
                              headers=self._headers, timeout=10)
             models = [m.get("id") for m in (r.json().get("data") or [])] if r.ok else []

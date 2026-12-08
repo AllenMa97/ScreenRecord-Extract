@@ -75,16 +75,6 @@
         </div>
         <ResultPanel :sid="sid" :status="meta?.status" />
       </section>
-
-      <section class="view-section">
-        <div class="section-head">
-          <div class="section-title">
-            <span class="section-index">④</span> 行为日志
-          </div>
-          <span class="section-sub">算法各阶段决策的实时记录</span>
-        </div>
-        <BehaviorLog :sid="sid" :live-logs="liveLogs" :status="meta.status" />
-      </section>
     </div>
   </div>
 
@@ -105,14 +95,12 @@ import StatusStepper from './StatusStepper.vue'
 import FrameInspector from './FrameInspector.vue'
 import AudioInspector from './AudioInspector.vue'
 import ResultPanel from './ResultPanel.vue'
-import BehaviorLog from './BehaviorLog.vue'
 
 const props = defineProps({
   sid: { type: String, required: true },
 })
 
 const meta = ref(null)
-const liveLogs = ref([])
 const refreshTick = ref(0)
 
 const frameInspector = ref(null)
@@ -143,7 +131,6 @@ function connectWs() {
     snapshot: onSnapshot,
     status: onStatus,
     event: onEvent,
-    log: onLog,
     onclose: () => {
       // 页面存活期间一律重连, 避免连接丢失后实时状态推送中断
       // Always reconnect while the view is alive; otherwise realtime
@@ -247,15 +234,7 @@ function onEvent(evt) {
   }
 }
 
-function onLog(entry) {
-  liveLogs.value.push(entry)
-  if (liveLogs.value.length > 3000) {
-    liveLogs.value.splice(0, liveLogs.value.length - 3000)
-  }
-}
-
-// 提取过程中节流刷新帧列表(静默, 不闪加载遮罩; 完成时由 handleCompletion 兜底)
-// throttled silent frame-list refresh while extracting; handleCompletion covers done
+// 提取过程中节流刷新帧列表
 function scheduleFrameRefresh() {
   if (frameRefreshTimer) return
   frameRefreshTimer = setTimeout(() => {
@@ -337,7 +316,6 @@ onMounted(() => {
 watch(
   () => props.sid,
   () => {
-    liveLogs.value = []
     loadMeta()
     if (ws) ws.close()
     connectWs()

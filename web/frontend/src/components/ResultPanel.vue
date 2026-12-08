@@ -25,6 +25,12 @@
           <el-tag size="small" type="warning" effect="plain">
             缺口 {{ result.statistics?.total_gaps ?? result.gaps?.length ?? 0 }}
           </el-tag>
+          <el-tag v-if="timelineSegments.length" size="small" type="info" effect="plain">
+            时间线 {{ timelineSegments.length }} 段
+          </el-tag>
+          <el-tag v-if="timelineHighlights.length" size="small" type="danger" effect="plain">
+            页面事件 {{ timelineHighlights.length }}
+          </el-tag>
           <el-tag v-if="result.llm_enhanced" size="small" type="info" effect="plain">
             LLM 增强
           </el-tag>
@@ -49,6 +55,44 @@
                 时间 {{ fmtClock(g.timestamp) }}
               </el-tag>
               <span class="gap-note">{{ g.note }}</span>
+            </div>
+          </div>
+        </el-collapse-item>
+      </el-collapse>
+
+      <!-- 语义时间线（纯规则页面切分；app_page 为高光页面事件） -->
+      <el-collapse v-if="timelineSegments.length" v-model="timelineOpen" class="timeline-collapse">
+        <el-collapse-item
+          :title="`语义时间线：${timelineSegments.length} 段，${timelineHighlights.length} 个页面事件`"
+          name="timeline"
+        >
+          <div class="timeline-list">
+            <div
+              v-for="(seg, i) in timelineSegments"
+              :key="i"
+              class="timeline-item"
+              :class="{ 'timeline-event': seg.kind === 'app_page' }"
+            >
+              <span class="timeline-time">{{ fmtTime(seg.start) }}–{{ fmtTime(seg.end) }}</span>
+              <el-tag
+                size="small"
+                :type="seg.kind === 'app_page' ? 'warning' : 'success'"
+                effect="plain"
+              >
+                {{ seg.label }}
+              </el-tag>
+              <span v-if="(seg.events || []).length" class="timeline-events">
+                <el-tag
+                  v-for="ev in seg.events"
+                  :key="ev"
+                  size="small"
+                  type="warning"
+                  effect="dark"
+                >{{ ev }}</el-tag>
+              </span>
+              <span v-if="(seg.texts || []).length" class="timeline-text">
+                {{ (seg.texts || []).join(' / ') }}
+              </span>
             </div>
           </div>
         </el-collapse-item>
@@ -161,6 +205,7 @@ const errorMsg = ref('')
 const gapOpen = ref([])
 const collapseOpen = ref([])
 const collapseOpenAudio = ref([])
+const timelineOpen = ref(['timeline'])
 
 watch(
   () => props.sid,
@@ -257,6 +302,10 @@ const audioSegments = computed(() => {
   return segs.filter((s) => (s.text || '').trim())
 })
 
+// 语义时间线（后端纯规则生成） / semantic timeline from backend
+const timelineSegments = computed(() => result.value?.timeline?.segments || [])
+const timelineHighlights = computed(() => result.value?.timeline?.highlights || [])
+
 // 音频源 / audio source from backend
 const audio = computed(() => result.value?.audio || null)
 
@@ -284,6 +333,10 @@ const audioStatus = computed(() => {
     }
   }
   if (!hasText) {
+    // 有明确失败原因(如 ASR 401/超时)时如实展示, 不要笼统说"未识别出人声"
+    if (a.reason) {
+      return { cls: 'orange', text: `音频转写异常：${a.reason}` }
+    }
     return {
       cls: 'orange',
       text: '有音轨且存在声音，但未识别出有效人声（可能为噪声或纯音乐）',
@@ -569,5 +622,55 @@ load()
   font-size: 13px;
   color: var(--el-text-color-secondary);
   padding: 6px 2px;
+}
+
+/* 语义时间线 / semantic timeline */
+.timeline-collapse {
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.timeline-collapse :deep(.el-collapse-item__header) {
+  font-size: 13px;
+  padding: 0 14px;
+}
+.timeline-collapse :deep(.el-collapse-item__wrap) {
+  max-height: 240px;
+  overflow-y: auto;
+}
+.timeline-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 2px;
+}
+.timeline-item {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--el-fill-color-light);
+}
+.timeline-item.timeline-event {
+  background: #fdf6ec;
+  box-shadow: inset 2px 0 0 var(--el-color-warning);
+}
+.timeline-time {
+  font-size: 12px;
+  color: var(--el-color-primary);
+  font-family: Consolas, monospace;
+  white-space: nowrap;
+}
+.timeline-text {
+  font-size: 12px;
+  color: var(--el-text-color-regular);
+  line-height: 1.5;
+  word-break: break-word;
+}
+.timeline-events {
+  display: inline-flex;
+  gap: 4px;
+  margin-right: 4px;
 }
 </style>

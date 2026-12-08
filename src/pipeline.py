@@ -49,9 +49,41 @@ from src.data_types import TextLine
 from src.utils.behavior_logger import BehaviorLogger
 from src.utils.image_utils import compute_mae, compute_dhash, hamming_distance
 from src.visual.chat_scene import chat_scene_reason
+from src.visual.scene_timeline import build_timeline
+from src.visual.bubble_detector import (
+    create_bubble_detector, filter_system_lines)
+from src.visual.yolo_element import YoloElementDetector
+from src.visual.yolo_jobs import YoloJobPrefetcher
 
 from src.audio.asr_client import AsrClient
 from src.audio.transcriptor import transcribe_media, TranscriptResult
+# 独立金融页面的文案特征: 元素模型命中银行卡/转账时, 还需至少 2 个特征词
+# 才按非聊天页丢弃整帧, 避免把聊天里的转账消息卡片误判为独立页面。
+_PAGE_TEXT_HINTS = ("卡号", "余额", "收款码", "付款码", "账单", "交易记录",
+                    "转账金额", "转账给", "转账说明", "确认收款", "手续费",
+                    "到账", "持卡人", "银行卡")
+
+# OCR 文案规则 -> 页面高光标签。元素模型在某些真实页面上召回有限(实测常见
+# 转账/红包/银行卡截图不命中), 文案特征作为第二通道; URL/APK 用单强信号,
+# 其余要求 >=2 个特征词, 避免把普通聊天里的单个词当页面。
+_TEXT_ELEMENT_RULES = (
+    ("银行卡", ("银行卡", "卡号", "持卡人", "账户余额", "储蓄卡", "信用卡"), 2),
+    ("转账", ("转账给", "确认收款", "转账金额", "收款方", "立即转账",
+              "转账成功"), 2),
+    ("红包", ("恭喜发财", "大吉大利", "领取红包", "微信红包", "拆红包"), 2),
+    ("APK安装包", (".apk", "安装包", "点击安装"), 1),
+    ("外部链接", ("http://", "https://", "www."), 1),
+)
+
+# 页面元素类别 -> 中文高光标签(Voice 由语音通道处理, 不在此列)
+_ELEMENT_LABELS = {
+    "APK": "APK安装包",
+    "BankCard": "银行卡",
+    "FundTransfer": "转账",
+    "RedPacket": "红包",
+    "URL": "外部链接",
+}
+
 from src.audio.voice_bubble_scanner import (VoiceBubbleScanner,
                                             cluster_static_observations,
                                             drop_narrow_bubbles,
@@ -173,6 +205,32 @@ class ExtractionPipeline:
         self._blur_detector = BlurDetector(config.blur, self._logger)
         self._visual_dedup = VisualDedup(config.visual_dedup, self._logger)
         self._ocr_client = OcrClient(config.ocr, self._logger)
+        # 气泡框检测(可插拔): 为收发方向提供比文本bbox更直接的证据。
+        # 帧号 -> [(bbox, side), ...]; 仅当原有像素/几何判定给不出方向时使用。
+        self._bubble_detector = create_bubble_detector(config.bubble_detector)
+        self._bubble_hints: dict = {}
+        # 页面元素模型(APK/银行卡/转账/红包/URL): 用于页面高光与非聊天页判定。
+        # Voice 类由语音扫描单独处理, 这里只关心页面元素。
+        self._page_element_detector = (
+            YoloElementDetector(config.bubble_detector)
+            if config.bubble_detector.get("element_enabled", True) else None)
+        self._frame_elements: dict = {}
+        # 帧 -> 页面高光事件(元素模型 + OCR 文案). 随 OCR 缓存持久化, 否则
+        # 断点重放时这些帧不再跑检测, 高光会整段消失。
+        self._frame_events: dict = {}
+        self._frame_elements_max = 200
+        # 任务式 YOLO 预取(大批量抽帧时改走 /jobs 接口, 减少逐帧 HTTP 往返)。
+        # 未就绪/失败时下游自动回退到单帧同步检测。
+        _job_cfg = dict(config.bubble_detector)
+        if (getattr(config, "audio", None) or {}).get("voice_yolo_enabled", True):
+            # 第二遍语音扫描也复用该预取器检测 Voice 类
+            _job_cfg["element_enabled"] = True
+        self._yolo_jobs = (
+            YoloJobPrefetcher(_job_cfg, cancel_event=self._cancel)
+            if _job_cfg.get("job_enabled", False) else None)
+        # 系统提示关键词(命中即丢弃); None 表示用内置默认表
+        self._system_keywords = config.bubble_detector.get(
+            "system_keywords") or None
         # 滚动帧低置信度过滤阈值(残影识别置信度更低)
         self._scroll_conf: float = float(config.ocr.get("scroll_confidence_threshold", 0.65))
         # OCR行级最低置信度: 真实聊天正文的PP-OCR置信度普遍>=0.95, 而气泡波形
@@ -202,6 +260,12 @@ class ExtractionPipeline:
         self._chat_wall_ratio: float = float(config.roi.get("chat_wall_ratio", 0.35))
         self._frame_chat: dict = {}
         self._frame_chat_max: int = 64
+        # 场景时间线: 每张已OCR帧的 (时间, 是否聊天, 原始OCR文本) 观测, 供
+        # 后处理做"页面切分+事件标注"(纯规则, 不依赖LLM)。
+        self._timeline_enabled: bool = bool(config.roi.get("timeline_enabled", True))
+        self._scene_obs: List[dict] = []
+        # 断点续传: 非聊天帧的原始页面文本(正文被丢弃, 但时间线需要它打标)
+        self._scene_cache: dict = {}
         self._stats = {
             "frames_sampled": 0,
             "frames_blur_skipped": 0,
@@ -263,9 +327,18 @@ class ExtractionPipeline:
         self._ocr_text_hits: List[object] = []           # 正文行(质量门用)
         self._ocr_duration_hits: List[object] = []       # 时长标签(反证用)
         self._audio_error: Optional[Exception] = None
+        # 第二遍视觉扫描(语音气泡)与主循环并行: 预热ROI定稿后启动
+        self._video_path: str = ""
+        self._voice_thread: Optional[threading.Thread] = None
+        self._vision_events: List[object] = []
 
         # 抽帧诊断保存
         self._frames_dir: Optional[str] = None
+        # 诊断帧异步写盘: 采集线程只入队, 编码+写文件由独立线程完成,
+        # 索引用常开句柄批量写, 避免每帧 open/close。
+        self._frame_writer_queue: Optional[queue.Queue] = None
+        self._frame_writer: Optional[threading.Thread] = None
+        self._frame_write_dropped: int = 0
 
         # 预热/探索阶段状态
         cal = config.calibration
@@ -283,6 +356,8 @@ class ExtractionPipeline:
 
         # OCR并行流水线结构
         self._ocr_concurrent: int = max(1, config.ocr.get("concurrent", 4))
+        # local_http: 每次请求合并的帧数(服务端 /ocr/batch 支持多图)
+        self._ocr_batch_size: int = max(1, int(config.ocr.get("batch_size", 8)))
         # mock模式是否允许写缓存(仅测试用; 默认False防止合成行污染真实缓存)
         self._cache_persist_mock: bool = bool(config.ocr.get("cache_persist_mock", False))
         self._submit_queue: queue.Queue = queue.Queue(
@@ -394,6 +469,7 @@ class ExtractionPipeline:
         """
         start_time = time.time()
         self._start_time = start_time
+        self._video_path = video_path
         print(f"[进度] 开始处理视频: {video_path}", flush=True)
         self._logger.log("pipeline", "start",
                          f"开始处理视频: {video_path}")
@@ -449,6 +525,7 @@ class ExtractionPipeline:
         # 被取消(Web 删除会话): 提前退出, 跳过后续的气泡扫描/后处理/音频合并
         # cancelled (session deleted via web): bail early
         if self._cancel.is_set():
+            self._close_yolo_jobs()
             self._logger.log("pipeline", "cancelled", "任务已取消(会话被删除)")
             self._emit("audio_progress", phase="error", done=1, total=1,
                        detail="任务已取消")
@@ -462,6 +539,8 @@ class ExtractionPipeline:
                 self._logger.log("pipeline", "warning",
                                  f"语音气泡扫描失败: {e}")
                 self._audio_error = e
+        # 语音扫描也复用任务式 YOLO 预取, 故在第二遍扫描结束后再关闭
+        self._close_yolo_jobs()
 
         # 后处理
         print("[进度] 帧处理完成, 进入后处理(组装/LLM增强)...", flush=True)
@@ -473,7 +552,23 @@ class ExtractionPipeline:
             lambda fid: self._sampler.read_roi_frame(fid)
             if self._sampler else None
         )
+        # 气泡框提示: 原像素/几何判定不足时, 用检测到的气泡归属补方向
+        self._assembler.set_bubble_provider(self._bubble_side_hint)
+        self._assembler.set_bubble_frame_provider(self._frame_bubble_hints)
         result = self._assembler.assemble()
+
+        # 语义时间线(纯规则): 页面切分 + 非聊天页高光, 独立于正文输出
+        if self._timeline_enabled:
+            try:
+                timeline = build_timeline(self._scene_obs)
+                result["timeline"] = timeline
+                if timeline["segments"]:
+                    print(f"[时间线] {timeline['summary']}", flush=True)
+                    self._logger.log("pipeline", "timeline",
+                                     f"语义时间线: {timeline['summary']}")
+            except Exception as e:
+                self._logger.log("pipeline", "timeline_error",
+                                 f"时间线生成失败 / timeline failed: {e}")
 
         # 音频侧: 等待后台转写线程, 合并转写+配对进最终结果
         if self._audio_enabled:
@@ -577,6 +672,8 @@ class ExtractionPipeline:
                 self._safe_float(cfg, "max_request_bytes", 16 * 1024 * 1024))),
             timeout=self._safe_float(cfg, "timeout", 600.0),
             max_retries=int(cfg.get("max_retries", 3)),
+            mode=str(cfg.get("mode", "openai")),
+            api_endpoint=str(cfg.get("api_endpoint", "")),
         )
 
     @staticmethod
@@ -647,6 +744,27 @@ class ExtractionPipeline:
         self._audio_events = []
         if not roi_box:
             return
+        # 视觉扫描已由 _start_voice_vision 并行完成; 未启动(未做预热校准等)
+        # 时在这里补跑。OCR 佐证必须在主循环结束后做(缓存文件此时才完整)。
+        if self._voice_thread is None:
+            self._run_voice_vision(video_path)
+        else:
+            self._voice_thread.join()
+            self._voice_thread = None
+        self._merge_voice_ocr(video_path)
+
+    def _run_voice_vision(self, video_path: str) -> None:
+        """第二遍视觉扫描: 固定间隔抽样检测语音气泡(不读 OCR 缓存)。"""
+        cfg = self._audio_cfg
+        roi_box = (self._roi_manager.roi_box
+                   if getattr(self._roi_manager, "roi_box", None)
+                   else None)
+        self._vision_events = []
+        if not roi_box:
+            return
+        element_detector = None
+        if cfg.get("voice_yolo_enabled", True):
+            element_detector = YoloElementDetector(cfg)
         scanner = VoiceBubbleScanner(
             roi_box=tuple(int(v) for v in roi_box),
             # 默认 0.55 是针对旧渲染(波形条)调的; 新视觉拟真 UI 下真实气泡
@@ -656,12 +774,52 @@ class ExtractionPipeline:
             voice_threshold=self._safe_float(cfg, "bubble_threshold", 0.45),
             sample_interval_s=self._safe_float(
                 cfg, "bubble_sample_interval_s", 0.2),
+            element_detector=element_detector,
+            element_interval_s=self._safe_float(
+                cfg, "voice_yolo_interval_s", 0.4),
+            # 元素模型走任务式批量预取: 逐帧同步实测约150ms/次, 是第二遍扫描
+            # 的主要开销; 预取未就绪/失败时自动只用视觉候选。
+            element_jobs=self._yolo_jobs if element_detector is not None else None,
+            element_wait_s=self._safe_float(
+                cfg, "voice_yolo_job_wait_s", 30.0),
         )
-        vision_events = scanner.scan(video_path)
+        vision_events = scanner.scan(video_path, cancel_event=self._cancel)
         # 静止帧的逐帧原始检测: 供 `cluster_static_observations` 在合并阶段按文档
         # 坐标重建气泡清单(跨帧身份跟踪在滚动式录屏上会错接, 见该函数说明)。
+        self._vision_events = list(vision_events)
         self._static_obs = list(scanner.static_observations)
         self._scroll_curve_img = list(scanner.scroll_curve)
+
+    def _start_voice_vision(self) -> None:
+        """预热/ROI 定稿后启动第二遍视觉扫描, 与主处理循环并行。
+
+        主循环大部分时间在等 OCR 网络返回, 把约10s的逐帧视觉计算藏进等待
+        窗口; 结果不变, 只是墙钟被压缩。取消时线程随进程退出, 不阻塞。
+        """
+        if not self._audio_enabled or self._voice_thread is not None:
+            return
+        if not self._audio_cfg.get("bubble_enabled", True):
+            return
+        if not getattr(self._roi_manager, "roi_box", None):
+            return
+        self._voice_thread = threading.Thread(
+            target=self._voice_vision_worker, daemon=True,
+            name="voice-vision")
+        self._voice_thread.start()
+
+    def _voice_vision_worker(self) -> None:
+        try:
+            self._run_voice_vision(self._video_path)
+        except Exception as e:
+            self._logger.log("pipeline", "warning",
+                             f"语音气泡视觉扫描失败: {e}")
+
+    def _merge_voice_ocr(self, video_path: str) -> None:
+        """视觉结果 + OCR时长标签/正文门合并, 生成最终语音事件。"""
+        roi_box = (self._roi_manager.roi_box
+                   if getattr(self._roi_manager, "roi_box", None)
+                   else None)
+        vision_events = self._vision_events
         # OCR时长标签仅作框内佐证(不在视觉清单外独立计数),
         # 避免全局 mm:ss 把界面时钟/进度误判为语音气泡。
         ocr_hits = []
@@ -821,41 +979,93 @@ class ExtractionPipeline:
             self._logger.log("pipeline", "frames_dir",
                              f"抽帧保存目录 / frames dir: {self._frames_dir}")
             print(f"[抽帧] 采样帧将保存到 {self._frames_dir}", flush=True)
+            # 独立写盘线程(有界队列: 满则丢弃诊断记录, 绝不阻塞采集)
+            self._frame_writer_queue = queue.Queue(maxsize=64)
+            self._frame_writer = threading.Thread(
+                target=self._frame_writer_loop, daemon=True,
+                name="frame-writer")
+            self._frame_writer.start()
         except OSError as e:
             self._logger.log("pipeline", "frames_dir_error",
                              f"抽帧目录创建失败 / mkdir failed: {e}")
             self._frames_dir = None
+
+    def _frame_writer_loop(self) -> None:
+        """诊断帧写盘线程: JPEG编码+写文件+索引写都在此线程, 不占用采集线程。"""
+        index_path = os.path.join(self._frames_dir, "frames_index.jsonl")
+        try:
+            fh = open(index_path, "a", encoding="utf-8")
+        except OSError:
+            fh = None
+        last_flush = time.time()
+        try:
+            while True:
+                item = self._frame_writer_queue.get()
+                try:
+                    if item is None:
+                        break
+                    fname, roi_frame, index = item
+                    if roi_frame is not None:
+                        ok, buf = cv2.imencode(
+                            ".jpg", roi_frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                        if ok:
+                            with open(os.path.join(self._frames_dir, fname),
+                                      "wb") as f:
+                                f.write(buf.tobytes())
+                    if fh is not None:
+                        fh.write(json.dumps(index, ensure_ascii=False) + "\n")
+                        if time.time() - last_flush >= 1.0:
+                            fh.flush()
+                            last_flush = time.time()
+                except OSError:
+                    pass
+                finally:
+                    self._frame_writer_queue.task_done()
+        finally:
+            if fh is not None:
+                try:
+                    fh.flush()
+                    fh.close()
+                except OSError:
+                    pass
+
+    def _stop_frame_writer(self) -> None:
+        """结束写盘线程并冲刷索引(仅生产结束后调用)。"""
+        if self._frame_writer_queue is None:
+            return
+        try:
+            self._frame_writer_queue.put(None, timeout=1.0)
+        except queue.Full:
+            pass
+        if self._frame_writer is not None:
+            self._frame_writer.join(timeout=5.0)
+        if self._frame_write_dropped:
+            print(f"[抽帧] 写盘队列满, 丢弃{self._frame_write_dropped}条诊断记录",
+                  flush=True)
 
     def _save_sampled_frame(self, fd: FrameData, verdict: str) -> None:
         """保存采样帧ROI图(诊断用)
         dup/blur帧与上一张OCR帧近乎相同, 不写图像文件(仅写索引), 避免磁盘
         堆积大量重复诊断图。
         """
-        if not self._frames_dir:
+        if not self._frames_dir or self._frame_writer_queue is None:
             return
+        fname = (f"f{fd.frame_id:04d}_t{fd.timestamp:.2f}s_"
+                 f"{fd.sampling_state}_{verdict}.jpg")
+        # 跳过去的帧不写图(与上一张OCR帧近乎相同), 只写索引
+        roi = None if verdict in ("dup", "blur", "thinned", "suppressed",
+                                  "settle_skip") else fd.roi_frame
         try:
-            fname = (f"f{fd.frame_id:04d}_t{fd.timestamp:.2f}s_"
-                     f"{fd.sampling_state}_{verdict}.jpg")
-            if verdict not in ("dup", "blur", "thinned", "suppressed",
-                               "settle_skip"):
-                ok, buf = cv2.imencode(
-                    ".jpg", fd.roi_frame, [cv2.IMWRITE_JPEG_QUALITY, 85]
-                )
-                if ok:
-                    with open(os.path.join(self._frames_dir, fname), "wb") as f:
-                        f.write(buf.tobytes())
-            with open(os.path.join(self._frames_dir, "frames_index.jsonl"),
-                      "a", encoding="utf-8") as f:
-                f.write(json.dumps({
-                    "frame_id": fd.frame_id,
-                    "timestamp": round(fd.timestamp, 3),
-                    "state": fd.sampling_state,
-                    "mae": round(fd.mae_value, 2),
-                    "verdict": verdict,
-                    "file": fname,
-                }, ensure_ascii=False) + "\n")
-        except OSError:
-            pass
+            self._frame_writer_queue.put_nowait((fname, roi, {
+                "frame_id": fd.frame_id,
+                "timestamp": round(fd.timestamp, 3),
+                "state": fd.sampling_state,
+                "mae": round(fd.mae_value, 2),
+                "verdict": verdict,
+                "file": fname,
+            }))
+        except queue.Full:
+            self._frame_write_dropped += 1
 
     def _init_ocr_cache(self, video_path: str) -> None:
         """初始化断点续传缓存(按视频指纹命名)"""
@@ -865,8 +1075,11 @@ class ExtractionPipeline:
             cache_dir = os.path.join(self._output_dir, "cache")
             os.makedirs(cache_dir, exist_ok=True)
             st = os.stat(video_path)
+            # 缓存版本号: bbox 坐标约定变更(局部OCR曾误用xywh, 下游按xyxy使用)
+            # 或清洗逻辑变化时递增, 使旧缓存失效, 强制重新OCR。
             fingerprint = hashlib.sha1(
                 f"{os.path.basename(video_path)}|{st.st_size}|{int(st.st_mtime)}"
+                f"|bbox_xyxy_v4_scene_events"
                 .encode()
             ).hexdigest()[:16]
             stem = os.path.splitext(os.path.basename(video_path))[0]
@@ -952,6 +1165,29 @@ class ExtractionPipeline:
                             f"缓存第{lineno}行帧条目损坏, 跳过 / corrupt frame entry")
                         continue
                     self._ocr_cache[fid] = lines
+                    scene = item.get("scene")
+                    if scene:
+                        # 非聊天帧的页面文本: 正文已丢弃, 时间线打标时要还原
+                        self._scene_cache[fid] = list(scene)
+                    bubbles = item.get("bubbles")
+                    if isinstance(bubbles, list):
+                        hints = []
+                        for b in bubbles:
+                            try:
+                                bb, side = b[0], str(b[1])
+                            except (IndexError, TypeError):
+                                continue
+                            if (isinstance(bb, (list, tuple)) and len(bb) >= 4
+                                    and side in ("收", "发")):
+                                hints.append((tuple(int(v) for v in bb[:4]),
+                                              side))
+                        if hints:
+                            self._bubble_hints[fid] = hints
+                    events = item.get("events")
+                    if isinstance(events, list):
+                        self._frame_events[fid] = [str(e) for e in events if e]
+                    if "chat" in item:
+                        self._frame_chat[fid] = bool(item["chat"])
                     count += 1
             if count > 0 or content_count > 0:
                 self._logger.log("pipeline", "cache_load",
@@ -982,12 +1218,185 @@ class ExtractionPipeline:
         box = getattr(self._roi_manager, "roi_box", None)
         return (int(box[0]), int(box[1])) if box else (0, 0)
 
+    def _detect_bubbles(self, fid: int):
+        """在当前OCR帧上做气泡框检测, 返回 Bubble 列表并缓存收发提示。
+
+        同一帧顺带跑一次页面元素模型(APK/银行卡/转账/红包/URL), 避免重复
+        读帧解码; 元素结果供页面高光与非聊天页判定使用。
+        任务式预取已产出结果时直接复用; 未就绪/失败则回退单帧同步检测。
+        """
+        bubble_on = getattr(self._bubble_detector, "enabled", True)
+        element_on = self._page_element_detector is not None
+        if self._sampler is None or not (bubble_on or element_on):
+            return []
+        pref_b = None
+        pref_e = None
+        if self._yolo_jobs is not None:
+            if bubble_on:
+                pref_b = self._yolo_jobs.bubble_result(fid)
+            if element_on:
+                pref_e = self._yolo_jobs.element_result(fid)
+        if pref_e is not None:
+            # 预取已给出"YOLO 零框"也是有效结论, 不再重复同步调用
+            self._store_frame_elements(fid, pref_e)
+        frame = None
+        if element_on and pref_e is None:
+            frame = self._sampler.read_roi_frame(fid)
+            if frame is not None and getattr(frame, "size", 0):
+                try:
+                    dets = self._page_element_detector.detect(frame)
+                except Exception:
+                    dets = []
+                self._store_frame_elements(fid, dets)
+        if not bubble_on:
+            return []
+        if pref_b is not None:
+            # 结果来自 YOLO 任务, 与同步路径保持一致: 零框时回退 classic
+            # 并标记 fallback(下游据此决定是否信任气泡)。
+            bubbles = pref_b
+            self._bubble_detector.last_used_fallback = False
+            if not bubbles:
+                fallback = getattr(self._bubble_detector, "_fallback", None)
+                if fallback is not None:
+                    if frame is None:
+                        frame = self._sampler.read_roi_frame(fid)
+                    if frame is not None and getattr(frame, "size", 0):
+                        bubbles = fallback.detect(frame, fid)
+                        self._bubble_detector.last_used_fallback = True
+        else:
+            if frame is None:
+                frame = self._sampler.read_roi_frame(fid)
+            if frame is None or not getattr(frame, "size", 0):
+                return []
+            try:
+                bubbles = self._bubble_detector.detect(frame, fid)
+            except Exception as e:
+                self._logger.log("pipeline", "bubble_detect_error",
+                                 f"帧{fid} 气泡检测失败: {e}", frame_id=fid)
+                return []
+        hints = [(tuple(int(v) for v in b.bbox), b.side)
+                 for b in bubbles if b.side in ("收", "发")]
+        if hints:
+            self._bubble_hints[fid] = hints
+        return bubbles
+
+    def _frame_bubble_hints(self, fid: int):
+        """供组装器回调: 返回某帧的全部气泡框 [(bbox, side)]。"""
+        try:
+            return self._bubble_hints.get(int(fid or 0), [])
+        except (TypeError, ValueError):
+            return []
+
+    def _prefetch_yolo(self, fid: int, frame, jpeg_bytes=None) -> None:
+        """把待检测帧交给任务式 YOLO 预取; 缓存命中的帧无需重复检测。
+
+        jpeg_bytes: 已编码的 JPEG(复用 OCR 帧缓存), 避免二次 imencode。
+        """
+        if self._yolo_jobs is None or fid in self._ocr_cache:
+            return
+        self._yolo_jobs.submit(fid, frame, jpeg_bytes=jpeg_bytes)
+
+    def _store_frame_elements(self, fid: int, dets) -> None:
+        """缓存某帧的元素检测结果(限长), 供高光/非聊天页判定复用。"""
+        if not dets:
+            return
+        self._frame_elements[fid] = dets
+        while len(self._frame_elements) > self._frame_elements_max:
+            self._frame_elements.pop(next(iter(self._frame_elements)))
+
+    def _detect_page_elements(self, fid: int) -> None:
+        """非聊天帧的页面元素检测(这些帧不会走气泡检测路径)。"""
+        if self._page_element_detector is None or self._sampler is None:
+            return
+        if fid in self._frame_elements:
+            return
+        if self._yolo_jobs is not None:
+            pref = self._yolo_jobs.element_result(fid)
+            if pref is not None:
+                self._store_frame_elements(fid, pref)
+                return
+        frame = self._sampler.read_roi_frame(fid)
+        if frame is None or not getattr(frame, "size", 0):
+            return
+        try:
+            dets = self._page_element_detector.detect(frame)
+        except Exception:
+            return
+        self._store_frame_elements(fid, dets)
+
+    def _element_events(self, fid: int) -> List[str]:
+        """该帧命中的页面元素高光标签(去重; 不含 Voice)。"""
+        labels: List[str] = []
+        for det in self._frame_elements.get(fid, []):
+            if str(det.cls).lower() == "voice":
+                continue
+            label = (_ELEMENT_LABELS.get(det.cls)
+                     or _ELEMENT_LABELS.get(str(det.cls).capitalize()))
+            if label and label not in labels:
+                labels.append(label)
+        return labels
+
+    def _has_element_class(self, fid: int, classes) -> bool:
+        """该帧是否命中指定元素类别(用于非聊天页判定)。"""
+        return any(det.cls in classes
+                   for det in self._frame_elements.get(fid, []))
+
+    def _text_element_events(self, ocr_lines) -> List[str]:
+        """按 OCR 文案识别页面高光(与元素模型互补的第二通道)。"""
+        joined = " ".join((t.text or "") for t in ocr_lines).lower()
+        labels: List[str] = []
+        for label, kws, min_hits in _TEXT_ELEMENT_RULES:
+            hits = sum(1 for kw in kws if kw.lower() in joined)
+            if hits >= min_hits:
+                labels.append(label)
+        return labels
+
+    def _bubble_side_hint(self, line) -> str:
+        """供组装器回调: 按文本行所在气泡框给出方向(无证据返回"")。"""
+        if not self._bubble_hints or not getattr(
+                self._bubble_detector, "enabled", True):
+            return ""
+        first_bbox = getattr(line, "first_bbox", None)
+        side = self._lookup_bubble_side(
+            getattr(line, "first_seen_frame", 0), first_bbox)
+        if side:
+            return side
+        return self._lookup_bubble_side(
+            getattr(line, "last_seen_frame", 0), getattr(line, "bbox", None))
+
+    def _lookup_bubble_side(self, fid: int, bbox) -> str:
+        """在指定帧的气泡框里找包含 bbox 中心的最小气泡, 返回其方向。"""
+        try:
+            hints = self._bubble_hints.get(int(fid or 0))
+            x1, y1, x2, y2 = (float(v) for v in bbox[:4])
+        except (TypeError, ValueError):
+            return ""
+        if not hints:
+            return ""
+        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        best_side, best_area = "", None
+        for bb, side in hints:
+            if bb[0] <= cx <= bb[2] and bb[1] <= cy <= bb[3]:
+                area = (bb[2] - bb[0]) * (bb[3] - bb[1])
+                if best_area is None or area < best_area:
+                    best_side, best_area = side, area
+        return best_side
+
     def _write_ocr_cache(self, fid: int, ts: float,
-                         lines: List[TextLine]) -> None:
+                         lines: List[TextLine],
+                         scene_texts: Optional[List[str]] = None,
+                         bubbles: Optional[List] = None,
+                         events: Optional[List[str]] = None,
+                         chat: Optional[bool] = None) -> None:
         """增量写OCR结果到缓存
 
         mock模式为测试模式, 合成行(mock_line_xxx)绝不写入缓存, 否则会污染
         真实缓存, 导致后续重放/断点续传拿到垃圾文本。
+
+        scene_texts: 非聊天帧的原始页面文本(不进入正文, 仅供时间线打标)。
+        bubbles: 该帧气泡框提示 [(bbox, side), ...], 供重放时免重复检测。
+        events: 该帧页面高光事件(银行卡/转账/红包/APK/链接), 供重放时还原。
+        chat: 该帧是否聊天界面; 重放时不再做场景判定, 需随缓存还原。
         """
         if self._ocr_client.mode == "mock" and not self._cache_persist_mock:
             return
@@ -1007,6 +1416,8 @@ class ExtractionPipeline:
                 # bbox 所属的 ROI 原点: 缓存跨预热期/稳态期混用两套 ROI 局部坐标,
                 # 读取方必须按帧还原(见 `_roi_origin`)。
                 "roi": list(self._roi_origin(fid)),
+                "chat": bool(chat if chat is not None
+                             else self._frame_chat.get(fid, True)),
                 "lines": [{
                     "text": t.text,
                     "bbox": list(t.bbox),
@@ -1014,6 +1425,12 @@ class ExtractionPipeline:
                     "timestamp": round(t.timestamp, 3),
                 } for t in lines],
             }
+            if scene_texts:
+                item["scene"] = scene_texts
+            if bubbles:
+                item["bubbles"] = [[list(bb), side] for bb, side in bubbles]
+            if events:
+                item["events"] = list(events)
             self._ocr_cache_fh.write(
                 json.dumps(item, ensure_ascii=False) + "\n"
             )
@@ -1107,8 +1524,9 @@ class ExtractionPipeline:
           producer → verdicts(帧判定) → consumer(主线程, 按帧序消费OCR结果)
         """
         n = self._ocr_concurrent
-        if self._ocr_client.mode != "api":
-            n = 1  # 本地/mock模式: 本地OCR不可并发, 退化为单worker
+        if self._ocr_client.mode not in ("api", "local_http"):
+            n = 1  # 进程内/mock模式: 本地OCR不可并发, 退化为单worker
+            # (local_http 是独立HTTP服务, 可并发, 保持 n 不变)
         self._workers = [
             threading.Thread(target=self._ocr_worker, daemon=True,
                              name=f"ocr-worker-{i}")
@@ -1136,6 +1554,16 @@ class ExtractionPipeline:
             w.join()
         if self._poller is not None:
             self._poller.join()
+        self._stop_frame_writer()
+
+    def _close_yolo_jobs(self) -> None:
+        """停止任务式 YOLO 预取线程(流水线结束时)。"""
+        if self._yolo_jobs is not None:
+            try:
+                self._yolo_jobs.close()
+            except Exception:
+                pass
+            self._yolo_jobs = None
 
     def _is_motion_fd(self, fd: FrameData) -> bool:
         """
@@ -1552,8 +1980,9 @@ class ExtractionPipeline:
                     self._update_warmup(fd)
                     continue
 
-            # 视觉去重(三档置信度)
-            dedup_result, gray = self._visual_dedup.check_with_gray(fd.roi_frame)
+            # 视觉去重(三档置信度): 复用采样器已算好的小灰度, 避免再次转换全分辨率ROI
+            dedup_result, gray = self._visual_dedup.check_with_gray(
+                fd.roi_frame, prepared_gray=fd.gray_dedup)
             self._cache_gray(fid, gray)
 
             # 预热观测收集
@@ -1591,6 +2020,10 @@ class ExtractionPipeline:
                     # 复用行的 bbox 沿用**源帧**的 ROI 局部坐标(盖章只改 fid/ts),
                     # 故本帧的 ROI 原点记为源帧的, 否则跨预热/稳态复用时错位。
                     self._frame_roi[fid] = self._roi_origin(src_fid)
+                    # 缓存本帧像素, 后处理气泡验证免seek重解码; 同一份 JPEG
+                    # 直接复用给 YOLO, 省一次编码。
+                    _jpeg = self._sampler.cache_roi_frame(fid, fd.roi_frame)
+                    self._prefetch_yolo(fid, fd.roi_frame, _jpeg)
                     self._store_result(fid, stamped)
                     # 聊天/非聊天判定: 复用路径同样要打标, 否则非聊天帧会漏过门控
                     self._mark_chat_scene(fid, ts, fd.roi_frame)
@@ -1622,6 +2055,8 @@ class ExtractionPipeline:
             self._mark_chat_scene(fid, ts, fd.roi_frame)
             # 记录裁图用的 ROI 原点: 该帧 OCR 行的 bbox 是这一版 ROI 的局部坐标
             self._frame_roi[fid] = (int(fd.roi_box[0]), int(fd.roi_box[1]))
+            _jpeg = self._sampler.cache_roi_frame(fid, fd.roi_frame)
+            self._prefetch_yolo(fid, fd.roi_frame, _jpeg)
             self._submit_queue.put((fd.roi_frame, fid, ts, dedup_result))
             self._ocr_expected += 1
             self._verdicts.put((fid, "ocr", ts, dedup_result, fd.mae_value,
@@ -1649,7 +2084,8 @@ class ExtractionPipeline:
         if fd is None:
             return
         try:
-            dedup_result, gray = self._visual_dedup.check_with_gray(fd.roi_frame)
+            dedup_result, gray = self._visual_dedup.check_with_gray(
+                fd.roi_frame, prepared_gray=fd.gray_dedup)
         except Exception:
             return
         fid, ts = fd.frame_id, fd.timestamp
@@ -1660,6 +2096,8 @@ class ExtractionPipeline:
         self._frame_value.update_reference(fd.gray_small)
         self._mark_chat_scene(fid, ts, fd.roi_frame)
         self._frame_roi[fid] = (int(fd.roi_box[0]), int(fd.roi_box[1]))
+        _jpeg = self._sampler.cache_roi_frame(fid, fd.roi_frame)
+        self._prefetch_yolo(fid, fd.roi_frame, _jpeg)
         self._submit_queue.put((fd.roi_frame, fid, ts, dedup_result))
         self._ocr_expected += 1
         self._verdicts.put((fid, "ocr", ts, dedup_result, fd.mae_value,
@@ -1669,49 +2107,107 @@ class ExtractionPipeline:
                          frame_id=fid)
 
     def _ocr_worker(self) -> None:
-        """OCR worker: 提交API任务(或本地/mock直接识别)"""
+        """OCR worker: 提交API任务(或本地/mock直接识别)。
+
+        local_http 模式下会把队列中已就绪的帧合并成一次批量请求(≤batch_size),
+        减少HTTP往返与临时文件开销。
+        """
         while True:
             item = self._submit_queue.get()
+            if item is _OCR_END:
+                self._submit_queue.task_done()
+                break
+
+            batch = [item]
+            end_after = False
+            if (self._ocr_client.mode == "local_http"
+                    and self._ocr_batch_size > 1):
+                while len(batch) < self._ocr_batch_size:
+                    try:
+                        nxt = self._submit_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt is _OCR_END:
+                        # 哨兵放回队列, 留给后续轮次退出
+                        self._submit_queue.put(_OCR_END)
+                        end_after = True
+                        break
+                    batch.append(nxt)
+
             try:
-                if item is _OCR_END:
-                    break
-                roi, fid, ts, _ = item
-                try:
-                    if fid in self._ocr_cache:
-                        # 断点续传: 命中缓存, 跳过OCR调用
-                        self._inc_stats("ocr_cache_hit", 1)
-                        self._store_result(fid, self._ocr_cache[fid])
-                    elif self._ocr_client.mode == "api":
-                        self._inc_stats("ocr_calls_made", 1)
-                        # 等待在途令牌(防429限流)
-                        with self._inflight_cond:
-                            while self._inflight >= self._inflight_limit:
-                                self._inflight_cond.wait(timeout=0.2)
-                            self._inflight += 1
-                        try:
-                            job_id = self._ocr_client.submit(roi, fid, ts)
-                        except Exception:
+                if len(batch) > 1:
+                    self._ocr_batch(batch)
+                else:
+                    roi, fid, ts, _ = batch[0]
+                    try:
+                        if fid in self._ocr_cache:
+                            # 断点续传: 命中缓存, 跳过OCR调用
+                            self._inc_stats("ocr_cache_hit", 1)
+                            self._store_result(fid, self._ocr_cache[fid])
+                        elif self._ocr_client.mode == "api":
+                            self._inc_stats("ocr_calls_made", 1)
+                            # 等待在途令牌(防429限流)
                             with self._inflight_cond:
-                                self._inflight -= 1
-                                self._inflight_cond.notify_all()
-                            raise
-                        self._remember_roi(fid, roi)
-                        with self._pending_lock:
-                            self._pending.append((job_id, fid, ts))
-                        with self._pending_cond:
-                            self._pending_cond.notify_all()
-                    else:
-                        # 本地/mock: 同步识别, 直接写结果
-                        self._inc_stats("ocr_calls_made", 1)
-                        lines = self._ocr_client.recognize(roi, fid, ts)
-                        self._store_result(fid, lines)
-                except Exception as e:
-                    self._logger.log("pipeline", "ocr_submit_error",
-                                     f"帧{fid} OCR失败 / OCR failed: {e}",
-                                     frame_id=fid)
+                                while self._inflight >= self._inflight_limit:
+                                    self._inflight_cond.wait(timeout=0.2)
+                                self._inflight += 1
+                            try:
+                                job_id = self._ocr_client.submit(roi, fid, ts)
+                            except Exception:
+                                with self._inflight_cond:
+                                    self._inflight -= 1
+                                    self._inflight_cond.notify_all()
+                                raise
+                            self._remember_roi(fid, roi)
+                            with self._pending_lock:
+                                self._pending.append((job_id, fid, ts))
+                            with self._pending_cond:
+                                self._pending_cond.notify_all()
+                        else:
+                            # 本地/mock: 同步识别, 直接写结果
+                            self._inc_stats("ocr_calls_made", 1)
+                            lines = self._ocr_client.recognize(roi, fid, ts)
+                            self._store_result(fid, lines)
+                    except Exception as e:
+                        self._logger.log("pipeline", "ocr_submit_error",
+                                         f"帧{fid} OCR失败 / OCR failed: {e}",
+                                         frame_id=fid)
+                        self._store_result(fid, [], failed=True)
+            except Exception as e:
+                self._logger.log("pipeline", "ocr_submit_error",
+                                 f"批量OCR失败({len(batch)}帧) / "
+                                 f"batch OCR failed: {e}")
+                for _, fid, _, _ in batch:
                     self._store_result(fid, [], failed=True)
             finally:
-                self._submit_queue.task_done()
+                for _ in batch:
+                    self._submit_queue.task_done()
+
+            if end_after:
+                break
+
+    def _ocr_batch(self, batch) -> None:
+        """local_http 批量识别: 缓存命中直接复用, 其余合并为一次请求。"""
+        calls = []
+        for roi, fid, ts, _ in batch:
+            if fid in self._ocr_cache:
+                self._inc_stats("ocr_cache_hit", 1)
+                self._store_result(fid, self._ocr_cache[fid])
+            else:
+                calls.append((roi, fid, ts))
+        if not calls:
+            return
+        self._inc_stats("ocr_calls_made", len(calls))
+        try:
+            results = self._ocr_client.recognize_batch(calls)
+        except Exception as e:
+            self._logger.log("pipeline", "ocr_submit_error",
+                             f"批量OCR失败({len(calls)}帧) / "
+                             f"batch OCR failed: {e}")
+            results = {}
+        for _, fid, _ in calls:
+            self._store_result(fid, results.get(fid, []),
+                               failed=(fid not in results))
 
     def _poller_loop(self) -> None:
         """轮询线程: 统一扫描在途API任务"""
@@ -1861,6 +2357,10 @@ class ExtractionPipeline:
         挡住非聊天内容污染正文; 非聊天判定会写行为日志(便于回溯)。
         """
         if not self._chat_scene_filter:
+            return
+        if fid in self._frame_chat:
+            # 缓存重放: 该帧的聊天/非聊天判定已随缓存还原(非聊天页在实时
+            # 判定里可能因页面卡片被判成聊天), 不再用现场判定覆盖。
             return
         is_chat, reason = chat_scene_reason(roi_frame, self._chat_wall_ratio)
         self._frame_chat[fid] = is_chat
@@ -2018,6 +2518,24 @@ class ExtractionPipeline:
             cleaned.append(ln)
         return cleaned
 
+    def _discard_non_chat_frame(self, fid: int, ts: float,
+                                ocr_lines: List[TextLine],
+                                scroll_frame: bool, ocr_failed: bool,
+                                reason: str,
+                                events: Optional[List[str]] = None) -> None:
+        """非聊天帧: 丢弃整帧OCR行, 仅落空缓存保证断点重放结果一致。"""
+        self._inc_stats("frames_non_chat_skipped", 1)
+        if events:
+            self._frame_events[fid] = list(events)
+        if fid not in self._ocr_cache and not ocr_failed:
+            self._write_ocr_cache(
+                fid, ts, [], scene_texts=[t.text for t in ocr_lines],
+                events=events, chat=False)
+            self._ocr_cache[fid] = []
+        print(f"[OCR] 帧{fid}: {reason}, 丢弃{len(ocr_lines)}行", flush=True)
+        self._emit("ocr_frame", frame_id=fid, timestamp=round(ts, 2),
+                   lines=[], scroll_frame=scroll_frame)
+
     def _consume_ocr_frame(self, fid: int, ts: float,
                            dedup_result, ocr_lines: List[TextLine],
                            mae: float = 0.0,
@@ -2048,20 +2566,82 @@ class ExtractionPipeline:
         # 聊天/非聊天界面分离: 非聊天帧(转账回单/银行页/设置页/长按菜单等)的
         # OCR行整帧丢弃, 且不进入跟踪/状态机/组装(避免非聊天界面误触发内容缺口);
         # 仅落一份空OCR缓存, 保证断点重放结果一致。
-        if self._chat_scene_filter and not self._frame_chat.pop(fid, True):
-            self._inc_stats("frames_non_chat_skipped", 1)
-            if fid not in self._ocr_cache and not ocr_failed:
-                self._write_ocr_cache(fid, ts, [])
-                self._ocr_cache[fid] = []
-            print(f"[OCR] 帧{fid}: 非聊天界面, 丢弃{len(ocr_lines)}行", flush=True)
-            self._emit("ocr_frame", frame_id=fid, timestamp=round(ts, 2),
-                       lines=[], scroll_frame=scroll_frame)
+        # 场景观测(原始OCR文本, 先于聊天过滤记录): 非聊天页的文字用于后续
+        # 页面分类(如"个人信息/账单"), 不能因为丢弃正文而丢失。
+        chat_flag = self._frame_chat.pop(fid, True)
+        scene_texts = ([t.text for t in ocr_lines]
+                       or self._scene_cache.pop(fid, []))
+        obs = None
+        if self._timeline_enabled and scene_texts:
+            obs = {"fid": fid, "ts": ts, "is_chat": chat_flag,
+                   "texts": scene_texts}
+            self._scene_obs.append(obs)
+        if self._chat_scene_filter and not chat_flag:
+            # 非聊天页的页面元素(银行卡/转账/APK...)是高光事件, 文字页背景
+            # 判定为"非聊天"时元素模型可补充更具体的页面标签。
+            # 先取回缓存中已持久化的事件: 重放时本帧不再跑 OCR/检测。
+            events = list(self._frame_events.get(fid, []))
+            self._detect_page_elements(fid)
+            for ev in (self._element_events(fid)
+                       + self._text_element_events(ocr_lines)):
+                if ev not in events:
+                    events.append(ev)
+            if obs is not None and events:
+                obs["events"] = events
+            self._discard_non_chat_frame(
+                fid, ts, ocr_lines, scroll_frame, ocr_failed, "非聊天界面",
+                events=events)
             return
         ocr_lines = self._clean_ocr_lines(
             ocr_lines, scroll_frame=scroll_frame, roi_w=roi_w, roi_h=roi_h)
         if not ocr_failed:
+            bubbles = self._detect_bubbles(fid) if ocr_lines else []
+            text_events = self._text_element_events(ocr_lines)
+            events = list(self._frame_events.get(fid, []))
+            for ev in self._element_events(fid) + text_events:
+                if ev not in events:
+                    events.append(ev)
+            if obs is not None and events:
+                obs["events"] = events
+            # 独立金融/红包页面判定: YOLO 气泡可信时不覆盖(聊天里的转账/红包
+            # 消息卡片); 只有 classic 兜底把整块页面卡片误当气泡、或没有 YOLO
+            # 气泡时, 才用页面文案+元素类别判定为非聊天页。链接/APK 常作为
+            # 聊天消息, 只记高光不丢正文。
+            page_hits = sum(
+                1 for kw in _PAGE_TEXT_HINTS
+                if any(kw in (t.text or "") for t in ocr_lines))
+            bubble_trusted = (
+                bool(bubbles)
+                and getattr(self._bubble_detector,
+                            "last_used_fallback", True) is False)
+            page_text = bool(text_events) and (
+                page_hits >= 2 or "红包" in text_events)
+            if (self._chat_scene_filter and not bubble_trusted
+                    and (page_text
+                         or (page_hits >= 2 and self._has_element_class(
+                             fid, ("BankCard", "FundTransfer"))))):
+                if obs is not None:
+                    obs["is_chat"] = False
+                self._discard_non_chat_frame(
+                    fid, ts, ocr_lines, scroll_frame, ocr_failed,
+                    "元素模型判定金融页面", events=events)
+                return
+            # 过滤平台系统提示/整宽卡片: 这类内容不属于聊天记录, 且OCR会把
+            # 一段提示拆成多行, 不丢弃会散成多条假消息。
+            if ocr_lines:
+                kept, dropped = filter_system_lines(
+                    ocr_lines, bubbles, self._system_keywords)
+                if dropped:
+                    self._logger.log(
+                        "pipeline", "system_lines_dropped",
+                        f"帧{fid} 丢弃{len(dropped)}行系统提示/卡片文本",
+                        frame_id=fid)
+                ocr_lines = kept
+            hints = [(tuple(int(v) for v in b.bbox), b.side)
+                     for b in bubbles if b.side in ("收", "发")]
             if fid not in self._ocr_cache:
-                self._write_ocr_cache(fid, ts, ocr_lines)
+                self._write_ocr_cache(fid, ts, ocr_lines, bubbles=hints,
+                                      events=events, chat=True)
                 self._ocr_cache[fid] = list(ocr_lines)
 
             # 内容指纹缓存: 该帧内容入缓存, 供后续同内容帧复用OCR结果
@@ -2232,6 +2812,8 @@ class ExtractionPipeline:
                          f"new={self._visual_dedup.current_new_threshold:.0f}")
         print(f"[进度] 预热结束(采样{self._warmup_count}帧), 阈值已校准, 进入稳态处理",
               flush=True)
+        # ROI 已定稿: 第二遍视觉扫描立即并行启动, 藏在后续 OCR 网络等待里
+        self._start_voice_vision()
         self._emit("stage", stage="steady",
                    detail=f"稳态处理(预热{self._warmup_count}帧, dup阈值="
                           f"{self._visual_dedup.current_dup_threshold:.0f})")

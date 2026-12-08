@@ -47,6 +47,24 @@ def to_markdown(data: dict) -> str:
         lines.append(f"| {label} | {value} |")
     lines.append("")
 
+    # 语义时间线(页面切分/高光事件)
+    timeline = data.get("timeline") or {}
+    t_segments = timeline.get("segments") or []
+    lines.append("## 语义时间线")
+    lines.append("")
+    if t_segments:
+        lines.append("| 时间 | 页面/事件 | 代表文本 |")
+        lines.append("|------|-----------|----------|")
+        for seg in t_segments:
+            text = " / ".join(seg.get("texts") or []).replace("|", "/")[:80]
+            lines.append(
+                f"| {fmt_time(seg.get('start', 0))}–{fmt_time(seg.get('end', 0))} "
+                f"| {seg.get('label', '')} | {text} |"
+            )
+    else:
+        lines.append("无")
+    lines.append("")
+
     # 内容段落
     sections = data.get("sections", [])
     if sections:

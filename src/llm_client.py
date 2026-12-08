@@ -313,6 +313,7 @@ class LlmClient:
         self._center_margin: int = int(chat_cfg.get("center_margin", 20))
         self._time_fallback: bool = chat_cfg.get("time_fallback", True)
         self._frame_provider = None      # 气泡像素颜色判定用帧提供器(流水线注入)
+        self._bubble_provider = None     # 气泡框方向提示(流水线注入)
         self._logger = logger
 
     def set_roi_width(self, width: int) -> None:
@@ -330,12 +331,18 @@ class LlmClient:
         """设置按帧序号(1基)取ROI帧的回调, 供气泡填充色判定收发。"""
         self._frame_provider = provider
 
+    def set_bubble_provider(self, provider) -> None:
+        """设置气泡框方向提示: provider(line) -> "收"/"发"/""。
+
+        气泡框(尤其 YOLO 检测结果)比填充色/留白更可靠, 有提示时优先采用。
+        """
+        self._bubble_provider = provider
+
     def _classify_side(self, line) -> str:
         """
         按气泡判定收发
 
-        像素优先: 气泡填充色(绿=发/白=收)适用全宽气泡布局; 无像素证据时
-        回退 bubble_merger.classify_side 的左右留白几何法。组装与合并共用。
+        优先级: 气泡框提示 > 像素填充色 > 左右留白几何法。组装与合并共用。
         返回 / Returns: "发" / "收" / ""
         """
         if not self._chat_enabled:
@@ -345,6 +352,13 @@ class LlmClient:
         override = getattr(line, "side_override", None)
         if override in ("发", "收"):
             return override
+        if self._bubble_provider is not None:
+            try:
+                side = self._bubble_provider(line)
+                if side:
+                    return side
+            except Exception:
+                pass
         if isinstance(line, TrackedLine):
             return classify_side_line(line, self._roi_width,
                                       self._center_margin, True,
@@ -448,6 +462,8 @@ class LlmClient:
    禁止拆成多行, 禁止把字面 \\n 改成句号/空格/逗号
 2. 每条消息一行, 格式: - 聊天时间 [发] ：完整内容  或  - 聊天时间 [收] ：完整内容
    ([我方发出]→[发], [对方发出]→[收], 聊天时间用行首标注的时间)
+   输入行已经带有 [发]/[收] 标记时, 必须原样沿用该标记, 严禁根据内容语义
+   或文字位置重新判断、互换方向; 只有输入行没有标记时才输出无标记行
    消息内部若含字面 \\n, 原样保留(表示气泡内换行)
 3. 滚动回看造成的重复内容只保留一次
 4. 明显OCR错字/乱码, 仅在上下文可确定时纠正; 其余严格保留原文

@@ -22,7 +22,7 @@ logging.basicConfig(level=logging.INFO,
 logger = logging.getLogger("web")
 
 app = FastAPI(
-    title="手机录屏内容提取 - 演示服务 / Screen-Recorder Extraction Demo",
+    title="Video Chat Record Extraction - Demo Service",
     version="0.1.0",
 )
 

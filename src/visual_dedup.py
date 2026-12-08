@@ -140,17 +140,24 @@ class VisualDedup:
         result, _ = self.check_with_gray(roi_frame)
         return result
 
-    def check_with_gray(self, roi_frame: np.ndarray
+    def check_with_gray(self, roi_frame: Optional[np.ndarray] = None,
+                        prepared_gray: Optional[np.ndarray] = None
                         ) -> Tuple[DedupResult, np.ndarray]:
         """
         检查当前帧是否为重复内容, 输出三档置信度, 并返回降采样灰度。
+
+        prepared_gray: 调用方已按同样规则(160宽, 保持纵横比)降采样好的灰度,
+        传入则跳过对全分辨率ROI的重复 cvtColor+resize(采样器已算过一次)。
 
         判定逻辑:
           1. 行差分 < dup_thresh * dup_tight_ratio → HIGH_CONF_DUP (跳过OCR)
           2. 行差分 > new_thresh * new_loose_ratio → HIGH_CONF_NEW (送OCR)
           3. 中间区域 → 条带dHash精筛 → 仍不确定 → GRAY_ZONE (送OCR+LLM)
         """
-        gray = self._prepare_gray(roi_frame)
+        if prepared_gray is not None:
+            gray = prepared_gray
+        else:
+            gray = self._prepare_gray(roi_frame)
 
         # 第一帧: 无比较对象
         if self._last_keyframe_gray is None:

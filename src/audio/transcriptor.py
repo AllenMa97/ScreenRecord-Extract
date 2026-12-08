@@ -157,6 +157,7 @@ def transcribe_media(
 
     total = len(tasks)
     results: List[VoiceUtterance] = []
+    errors: List[str] = []
 
     def _one(seg):
         t0, t1 = seg
@@ -164,6 +165,7 @@ def transcribe_media(
         try:
             return asr_client.transcribe_pcm(seg_pcm, sr, t0, t1)
         except Exception as e:
+            errors.append(str(e))
             logger.warning("段[%.2f,%.2f] 转写失败: %s", t0, t1, e)
             return VoiceUtterance(start=t0, end=t1, text="", events=[])
 
@@ -198,8 +200,13 @@ def transcribe_media(
     results.sort(key=lambda u: u.start)
     # 全片均方根能量(线性): 供上层区分"静音"(≈0) 与 "有声音(含噪声/人声)"。
     rms = float(np.sqrt(np.mean(samples ** 2))) if samples.size else 0.0
+    # 全部段都失败且无任何文本时, 把真实原因透出(如 401 鉴权失败),
+    # 避免前端把"ASR 调用失败"误报成"未识别出有效人声"。
+    reason = ""
+    if errors and not any(u.text for u in results):
+        reason = f"ASR 调用失败: {errors[0]}"
     return TranscriptResult(
         source=base, duration=duration, has_audio=True,
         segments=results, vad_utterances=len(utts),
-        rms_level=rms,
+        rms_level=rms, reason=reason,
     )
