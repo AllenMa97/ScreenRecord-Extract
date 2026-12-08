@@ -105,6 +105,12 @@ class FrameSampler:
         self._frame_cache_bytes: int = 0
         self._frame_cache_max_bytes: int = int(
             config.get("verify_frame_cache_mb", 256)) * 1024 * 1024
+        # 解码帧LRU: read_roi_frame 常被多处(气泡检测/页面元素/组装期像素验证)
+        # 重复回读同一帧, 除JPEG字节外再留最近几帧的解码结果, 免重复 imdecode。
+        # 返回的对象视为只读, 调用方不得原地修改。
+        self._decoded_cache: OrderedDict = OrderedDict()
+        self._decoded_cache_max: int = int(
+            config.get("verify_frame_decoded_cache", 8))
 
         # 最近一次相位相关结果(供_build_frame读取)
         self._pc_last_dx: float = 0.0
@@ -117,6 +123,12 @@ class FrameSampler:
         self._static_ref_gray: Optional[np.ndarray] = None  # 快进参考帧
         self._static_confirm_frames: int = 20   # 静止确认帧数(open后按fps推导)
         self._max_step: int = 30             # 最大步长(open后按fps推导)
+
+        # 扫描帧回调: 主循环解码出的帧按 ~interval_s 秒回调一次, 供第二遍语音
+        # 气泡扫描直接复用, 免去再开一路解码器把整片视频重解一遍。
+        self._scan_hook = None
+        self._scan_interval_s: float = 0.2
+        self._last_scan_ts: Optional[float] = None
 
     def open(self, video_path: str) -> bool:
         """打开视频文件"""
@@ -151,6 +163,36 @@ class FrameSampler:
         """设置ROI框"""
         self._roi_box = roi_box
 
+    def set_scan_hook(self, hook, interval_s: float = 0.2) -> None:
+        """注册扫描帧回调(合并第二遍语音扫描, 复用主循环已解码帧)。
+
+        hook 参数: (ts, video_index, roi_frame, roi_box)。快进阶段也会在抽样
+        时刻 retrieve 出帧回调, 因此回调的时间覆盖率与独立第二遍扫描相同,
+        但不再重复解码整段视频。
+        """
+        self._scan_hook = hook
+        self._scan_interval_s = max(0.05, float(interval_s))
+
+    def _scan_due(self, ts: float) -> bool:
+        """当前时刻是否到达下一个扫描抽样点"""
+        return (self._scan_hook is not None
+                and (self._last_scan_ts is None
+                     or ts - self._last_scan_ts >= self._scan_interval_s - 1e-6))
+
+    def _emit_scan_frame(self, ts: float, video_index: int,
+                         frame: np.ndarray) -> None:
+        """按抽样间隔把已解码帧交给扫描回调"""
+        if not self._scan_due(ts):
+            return
+        self._last_scan_ts = ts
+        x, y, w, h = self._roi_box
+        roi = frame[y:y + h, x:x + w].copy()
+        try:
+            self._scan_hook(ts, video_index, roi, (x, y, w, h))
+        except Exception as e:  # 扫描异常不能拖垮主采样
+            self._logger.log("frame_sampler", "warning",
+                             f"扫描帧回调失败: {e}", frame_id=video_index)
+
     def read_roi_frame(self, frame_id: int) -> Optional[np.ndarray]:
         """
         按采样帧序号(1基)随机读取ROI裁剪帧, 供气泡像素验证使用。
@@ -165,13 +207,21 @@ class FrameSampler:
         裁剪用**该帧当时**的 ROI(见 `_roi_history`), 不是终版 ROI: 自适应 ROI
         在预热结束时会挪原点/改高度, 而跟踪行携带的 bbox 是裁图当时那一版 ROI
         的局部坐标, 用终版 ROI 裁会让预热期帧的 bbox 整体错位甚至越界。
+
+        返回的帧视为**只读**: 同一帧多次回读可能拿到同一个 ndarray(解码缓存),
+        调用方不得原地修改。
         """
+        cached = self._decoded_cache.get(frame_id)
+        if cached is not None:
+            self._decoded_cache.move_to_end(frame_id)
+            return cached
         cached = self._frame_cache.get(frame_id)
         if cached is not None:
             self._frame_cache.move_to_end(frame_id)
             frame = cv2.imdecode(np.frombuffer(cached, dtype=np.uint8),
                                  cv2.IMREAD_COLOR)
             if frame is not None:
+                self._remember_decoded(frame_id, frame)
                 return frame
         if self._cap is None or not self._cap.isOpened():
             return None
@@ -182,14 +232,27 @@ class FrameSampler:
         ok, frame = self._cap.read()
         if not ok or frame is None:
             return None
-        return self._get_roi_frame(frame, self._roi_history.get(frame_id))
+        roi = self._get_roi_frame(frame, self._roi_history.get(frame_id))
+        self._remember_decoded(frame_id, roi)
+        return roi
+
+    def _remember_decoded(self, frame_id: int, frame: np.ndarray) -> None:
+        """把解码/裁剪好的帧放进小容量LRU, 供同一帧的多次回读复用。"""
+        if self._decoded_cache_max <= 0 or frame is None:
+            return
+        self._decoded_cache[frame_id] = frame
+        self._decoded_cache.move_to_end(frame_id)
+        while len(self._decoded_cache) > self._decoded_cache_max:
+            self._decoded_cache.popitem(last=False)
 
     def cache_roi_frame(self, frame_id: int, roi_frame: np.ndarray,
                         quality: int = 90) -> Optional[bytes]:
         """缓存OCR帧的JPEG字节(按字节预算LRU), 供后处理像素验证免seek重解码。
 
-        返回同一份编码字节, 调用方可直接复用给 YOLO 任务, 避免重复 imencode。
+        返回同一份编码字节, 调用方可直接复用给 YOLO 任务/OCR, 避免重复 imencode。
         """
+        if roi_frame is not None and getattr(roi_frame, "size", 0):
+            self._remember_decoded(frame_id, roi_frame)
         if (self._frame_cache_max_bytes <= 0 or roi_frame is None
                 or not roi_frame.size):
             return None
@@ -317,6 +380,7 @@ class FrameSampler:
             return None
         self._frame_idx += 1
         current_time = self._frame_idx / self._fps
+        self._emit_scan_frame(current_time, self._frame_idx, frame)
 
         # 帧间变化速度(与上一视频帧比较)
         gray_small, gray_dedup = self._compute_roi_grays(frame)
@@ -356,11 +420,19 @@ class FrameSampler:
 
     def _fast_forward_frame(self) -> Optional[FrameData]:
         """快进采样: 跳帧解码, 与静止参考帧比较"""
-        # 跳过step-1帧(仅grab不解码), 再retrieve()解码缓冲中的最后一帧。
-        for _ in range(self._step - 1):
+        # 跳过step-1帧, 再retrieve()解码缓冲中的最后一帧。扫描回调在抽样时刻
+        # 需要真实帧, 因此在 grab 循环内按间隔 retrieve 出帧喂给回调(只多一次
+        # sws转换/拷贝, 不再重复解码); 帧号按 entry 时的解码位置 + 已grab数 推算。
+        start_idx = self._frame_idx
+        for i in range(1, self._step):
             if not self._cap.grab():
                 self._logger.log("frame_sampler", "eof", "视频结束 / End of video")
                 return None
+            ts_i = (start_idx + i) / self._fps
+            if self._scan_due(ts_i):
+                ok, scanned = self._cap.retrieve()
+                if ok:
+                    self._emit_scan_frame(ts_i, start_idx + i, scanned)
         ret, frame = self._cap.retrieve()
         if not ret:
             self._logger.log("frame_sampler", "eof", "视频结束 / End of video")
@@ -372,6 +444,7 @@ class FrameSampler:
         # 按错误帧号seek, 读到另一时刻的画面。
         self._frame_idx = int(round(self._cap.get(cv2.CAP_PROP_POS_FRAMES)))
         current_time = self._frame_idx / self._fps
+        self._emit_scan_frame(current_time, self._frame_idx, frame)
 
         gray_small, gray_dedup = self._compute_roi_grays(frame)
         if self._static_ref_gray is None:

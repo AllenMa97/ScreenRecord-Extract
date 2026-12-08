@@ -106,6 +106,7 @@ def transcribe_media(
     vad_kwargs: Optional[dict] = None,
     progress: Optional[Callable[[int, int], None]] = None,
     is_cancelled: Optional[Callable[[], bool]] = None,
+    pcm_wav_path: Optional[str] = None,
 ) -> TranscriptResult:
     """对媒体文件做"VAD切段 → 逐段转写", 返回完整结果。
 
@@ -120,6 +121,8 @@ def transcribe_media(
         progress: 可选回调 (done, total), 供上层展示进度。
         is_cancelled: 可选回调; 返回 True 时中途停止调度剩余的 ASR 段
             (用于 Web 用户删除运行中会话时, 避免已删会话继续占用 ASR/GPU)。
+        pcm_wav_path: 可选; 解码后的16bit单声道PCM缓存路径。后续逐条语音
+            切段直接读它, 免去把整条音轨再解码一遍(写失败不影响转写)。
 
     返回: TranscriptResult(包含带时间锚点的语音段列表)。
     """
@@ -138,6 +141,15 @@ def transcribe_media(
     samples: np.ndarray = decoded.samples
     sr = decoded.sample_rate
     duration = decoded.duration
+    if pcm_wav_path:
+        try:
+            parent = os.path.dirname(pcm_wav_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(pcm_wav_path, "wb") as f:
+                f.write(asr_client.pcm_to_wav(samples, sr))
+        except OSError as e:
+            logger.warning("PCM缓存写入失败(逐条语音将回退二次解码): %s", e)
     vk = dict(vad_kwargs or {})
     max_bytes = max_request_bytes or getattr(asr_client, "max_request_bytes", None)
     try:

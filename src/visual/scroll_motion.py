@@ -33,30 +33,12 @@ except Exception:  # pragma: no cover
     cv2 = None
 
 
-SAMPLE_INTERVAL_S = 0.2   # 采样间隔(与气泡扫描一致)
-WORK_WIDTH = 320          # 工作宽度; 先降采样再匹配, 降内存与噪声
 STRIP_COUNT = 6           # 横向条带数
 STRIP_H_RATIO = 0.10      # 每条带高度占 ROI 高比例
 MIN_MATCH_SCORE = 0.80    # 单条带模板匹配得分下限
 MIN_STRIPS = 3            # 至少多少条带参与(且得分达标)才认为该步可靠
 MAX_STRIP_SPREAD = 4.0    # 条带位移的绝对中位差上限(px), 超过视为不可靠
 MAX_DY_RATIO = 0.45       # 单步位移上限(相对工作高度), 防止匹配到错误重复结构
-
-
-def _work_gray(frame: np.ndarray, roi_box: Tuple[int, int, int, int],
-               work_width: int = WORK_WIDTH) -> Optional[np.ndarray]:
-    """裁 ROI → 降采样 → 灰度 float32; 空帧返回 None。"""
-    if cv2 is None:
-        return None
-    x, y, w, h = (int(v) for v in roi_box)
-    roi = frame[y:y + h, x:x + w]
-    if roi.size == 0 or roi.ndim != 3:
-        return None
-    if roi.shape[1] > work_width:
-        scale = work_width / float(roi.shape[1])
-        roi = cv2.resize(roi, (work_width, int(round(roi.shape[0] * scale))),
-                         interpolation=cv2.INTER_AREA)
-    return cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
 
 
 def estimate_step_dy(prev_gray: np.ndarray,
@@ -101,47 +83,6 @@ def estimate_step_dy(prev_gray: np.ndarray,
     if spread > MAX_STRIP_SPREAD:
         return None
     return med
-
-
-def estimate_scroll_curve(video_path: str,
-                          roi_box: Tuple[int, int, int, int],
-                          interval_s: float = SAMPLE_INTERVAL_S
-                          ) -> List[Tuple[float, float]]:
-    """扫描视频, 返回图像侧累计滚动曲线 [(t, offset)]。
-
-    offset 与 OCR 路径同向: 内容上滚(屏幕上移)时 offset 增大。
-    无法可靠估计的步不改变 offset(视为静止), 与 OCR 路径的兜底一致。
-    """
-    if cv2 is None:
-        return []
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        return []
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    frame_skip = max(1, int(round(interval_s * fps)))
-    curve: List[Tuple[float, float]] = []
-    offset = 0.0
-    prev_gray = None
-    fid = 0
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        if fid % frame_skip != 0:
-            fid += 1
-            continue
-        ts = fid / fps
-        gray = _work_gray(frame, roi_box)
-        if gray is not None:
-            if prev_gray is not None and prev_gray.shape == gray.shape:
-                dy = estimate_step_dy(prev_gray, gray)
-                if dy is not None:
-                    offset += -dy          # 内容上移(dy<0) → 偏移增大
-            curve.append((ts, offset))
-            prev_gray = gray
-        fid += 1
-    cap.release()
-    return curve
 
 
 def offset_at(curve: List[Tuple[float, float]], t: float) -> float:

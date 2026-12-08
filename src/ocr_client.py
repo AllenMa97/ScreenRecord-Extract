@@ -16,7 +16,7 @@ AI Studio任务API流程:
 
 import json
 import time
-from typing import List
+from typing import List, Optional
 
 import numpy as np
 
@@ -155,16 +155,22 @@ class OcrClient:
         raise last_exc
 
     def submit(self, roi_frame: np.ndarray, frame_id: int = 0,
-               timestamp: float = 0.0) -> str:
+               timestamp: float = 0.0,
+               jpeg_bytes: Optional[bytes] = None) -> str:
         """
         提交OCR任务, 立即返回jobId(不等待结果)
         用于并行流水线: 提交后由轮询线程统一收集结果。
         非API模式返回None
+
+        jpeg_bytes: 调用方已编码好的JPEG字节(与 roi_frame 同像素), 传入则
+        免去一次重复 imencode。
         """
         if self._mode != "api":
             return None
         prepared = normalize_for_ocr(roi_frame)
-        img_bytes = self._encode_jpg(prepared)
+        img_bytes = self._reuse_jpeg(roi_frame, jpeg_bytes)
+        if img_bytes is None:
+            img_bytes = self._encode_jpg(prepared)
         return self._with_retry(
             lambda: self._submit_job(img_bytes, frame_id),
             frame_id, "OCR提交"
@@ -207,7 +213,8 @@ class OcrClient:
         return self._with_retry(_poll, frame_id, "OCR轮询")
 
     def recognize(self, roi_frame: np.ndarray, frame_id: int = 0,
-                  timestamp: float = 0.0) -> List[TextLine]:
+                  timestamp: float = 0.0,
+                  jpeg_bytes: Optional[bytes] = None) -> List[TextLine]:
         """
         识别ROI帧中的文本
 
@@ -217,6 +224,8 @@ class OcrClient:
             roi_frame: ROI裁剪帧(原始分辨率)
             frame_id: 帧ID
             timestamp: 时间戳
+            jpeg_bytes: 调用方已编码好的JPEG字节(与 roi_frame 同像素); 传入则
+                免去重复 imencode(None 时按帧现场编码)
         返回:
             文本行列表
         """
@@ -230,12 +239,30 @@ class OcrClient:
                 return self._local_recognize(prepared, frame_id, timestamp)
             return self._mock_recognize(prepared, frame_id, timestamp)
         elif self._mode == "local_http":
-            return self._http_recognize(prepared, frame_id, timestamp)
+            return self._http_recognize(
+                prepared, frame_id, timestamp,
+                jpeg_bytes=self._reuse_jpeg(roi_frame, jpeg_bytes))
         else:
             return self._api_recognize(prepared, frame_id, timestamp)
 
+    @staticmethod
+    def _reuse_jpeg(roi_frame: np.ndarray,
+                    jpeg_bytes: Optional[bytes]) -> Optional[bytes]:
+        """判断外部JPEG字节能否直接复用。
+
+        normalize_for_ocr 对宽度 ≤1280 的帧是恒等变换(不缩放不改通道), 此时
+        字节与发送图完全一致; 超宽帧会被缩放, 复用字节会改变OCR输入, 故放弃。
+        """
+        if jpeg_bytes is None:
+            return None
+        try:
+            return jpeg_bytes if roi_frame.shape[1] <= 1280 else None
+        except (AttributeError, IndexError):
+            return None
+
     def _http_recognize(self, frame: np.ndarray, frame_id: int,
-                        timestamp: float) -> List[TextLine]:
+                        timestamp: float,
+                        jpeg_bytes: Optional[bytes] = None) -> List[TextLine]:
         """通过本地HTTP OCR服务识别。
 
         服务契约(7424):
@@ -251,17 +278,20 @@ class OcrClient:
         import cv2
         import requests
 
-        ok, buf = cv2.imencode(".jpg", frame,
-                               [cv2.IMWRITE_JPEG_QUALITY, 90])
-        if not ok:
-            return []
+        data_bytes = jpeg_bytes
+        if data_bytes is None:
+            ok, buf = cv2.imencode(".jpg", frame,
+                                   [cv2.IMWRITE_JPEG_QUALITY, 90])
+            if not ok:
+                return []
+            data_bytes = buf.tobytes()
         if self._tmp_dir is None:
             self._tmp_dir = tempfile.mkdtemp(prefix="screen_ocr_")
         path = os.path.join(self._tmp_dir, f"f{frame_id:06d}.jpg")
         data = None
         try:
             with open(path, "wb") as f:
-                f.write(buf.tobytes())
+                f.write(data_bytes)
             resp = requests.post(
                 self._api_endpoint,
                 json={"files": [{"id": f"f{frame_id}", "src": path}],
@@ -508,10 +538,11 @@ class OcrClient:
         return (int(x0), int(y0), int(x0 + w), int(y0 + h))
 
     def recognize_batch(self, items) -> dict:
-        """批量识别: [(roi_frame, frame_id, timestamp)] → {frame_id: [TextLine]}。
+        """批量识别: [(roi_frame, frame_id, timestamp[, jpeg_bytes])] → {id: lines}。
 
         一次请求发送多张图(服务端 /ocr/batch), 降低HTTP与临时文件开销;
-        响应中的 src 用于回连帧号, 缺失时按入参顺序兜底。
+        响应中的 src 用于回连帧号, 缺失时按入参顺序兜底。item 第4项为调用方
+        已编码的JPEG字节(与像素完全一致), 传入则免去重复 imencode。
         """
         import os
         import tempfile
@@ -519,7 +550,7 @@ class OcrClient:
         import cv2
         import requests
 
-        out = {fid: [] for _, fid, _ in items}
+        out = {it[1]: [] for it in items}
         if not items:
             return out
         if self._tmp_dir is None:
@@ -527,15 +558,19 @@ class OcrClient:
 
         paths = {}
         files = []
-        for frame, fid, ts in items:
-            ok, buf = cv2.imencode(".jpg", frame,
-                                   [cv2.IMWRITE_JPEG_QUALITY, 90])
-            if not ok:
-                continue
+        for item in items:
+            frame, fid, ts = item[0], item[1], item[2]
+            data_bytes = item[3] if len(item) > 3 else None
+            if data_bytes is None:
+                ok, buf = cv2.imencode(".jpg", frame,
+                                       [cv2.IMWRITE_JPEG_QUALITY, 90])
+                if not ok:
+                    continue
+                data_bytes = buf.tobytes()
             path = os.path.join(self._tmp_dir, f"f{fid:06d}.jpg")
             try:
                 with open(path, "wb") as f:
-                    f.write(buf.tobytes())
+                    f.write(data_bytes)
             except OSError:
                 continue
             paths[path] = (fid, ts, frame.shape)
@@ -584,8 +619,7 @@ class OcrClient:
                     meta = by_path.get(os.path.normcase(item["src"]))
             if meta is None and idx < len(items):
                 # 服务未回显id/src时按入参顺序兜底
-                _, fid, ts = items[idx]
-                meta = (fid, ts, items[idx][0].shape)
+                meta = (items[idx][1], items[idx][2], items[idx][0].shape)
             if meta is None:
                 continue
             fid, ts, shape = meta

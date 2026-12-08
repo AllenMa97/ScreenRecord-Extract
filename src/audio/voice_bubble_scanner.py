@@ -1,14 +1,15 @@
 """
 语音气泡扫描器 (Voice-Bubble Scanner)
 
-对话记录屏做一次**独立的后处理第二遍扫描**: 用 cv2 重开视频, 按时间抽样帧,
-对 ROI 区域跑轻量气泡检测, 归并出"每个语音气泡何时出现在屏幕上"的事件
-(含方向 '发'/'收'), 作为把音频转写配对回聊天记录的时间锚点。
+对话记录屏按时间抽样帧, 对 ROI 区域跑轻量气泡检测, 归并出"每个语音气泡何时
+出现在屏幕上"的事件(含方向 '发'/'收'), 作为把音频转写配对回聊天记录的时间锚点。
 方向由视觉层按气泡**水平位置**(相对会话区中线: 右侧'发'/左侧'收')判定, 颜色
 仅作辅助, 故非绿气泡也能得到方向。
 
-与 OCR producer 解耦: 不触碰既有采样/去重/OCR 流程, 低风险; 抽样(默认每
-0.2s 一帧)成本低。
+两种驱动方式:
+  - ``scan(video_path)``: 独立整片扫描(离线工具/回退路径), 自己开 cv2 解码。
+  - ``start()/feed_frame()/finish()``: 流式喂帧。主流水线把**已经解码**的帧按
+    相同抽样节奏喂进来, 不再为第二遍扫描重复解码整段视频。
 """
 from __future__ import annotations
 
@@ -112,6 +113,53 @@ class VoiceBubbleScanner:
         # 纵向位移并累计(原始 ROI 像素)。OCR 公共文本行在缓存稀疏时会漏记整段
         # 滚动(见 `report_merge.build_scroll_curve`), 该曲线作为其可信度兜底。
         self.scroll_curve: List[Tuple[float, float]] = []
+        # 流式喂帧状态(由 start() 复位, 见 feed_frame 说明)
+        self._started = False
+        self._events: List[VoiceEvent] = []
+        self._pending: List[Tuple[float, bool, list, Optional[int], ROI_TYPE]] = []
+        self._prev_gray: Optional[np.ndarray] = None
+        self._pc_win = None
+        self._scroll_offset = 0.0
+        self._prev_roi: Optional[ROI_TYPE] = None
+
+    # ------------------------------------------------------------------
+    # 驱动方式一: 独立整片扫描(工具/回退)
+    # ------------------------------------------------------------------
+    def start(self) -> None:
+        """复位扫描状态(整片扫描与流式喂帧共用)。"""
+        self._active = []
+        self.static_observations = []
+        self.scroll_curve = []
+        self._events = []
+        self._pending = []
+        self._prev_gray = None
+        self._pc_win = None
+        self._scroll_offset = 0.0
+        self._last_element_ts = float("-inf")
+        self._prev_roi = None
+        self._started = True
+
+    def set_roi_box(self, roi_box: ROI_TYPE) -> None:
+        """更新裁剪 ROI(合并解码路径下, 预热结束定稿后调用)。"""
+        self._roi_box = tuple(int(v) for v in roi_box)
+
+    def finish(self, progress=None) -> List[VoiceEvent]:
+        """结束喂帧: 回填元素检测结果, 返回去重后的事件(按时间排序)。"""
+        deadline = time.time() + self._element_wait
+        for ts, is_static, cands, job_key, (x, y, w, h) in self._pending:
+            if job_key is not None:
+                remain = max(0.0, deadline - time.time())
+                dets = (self._jobs.element_result(job_key, timeout=remain)
+                        if remain > 0 else None)
+                if dets:
+                    self._merge_element_dets(cands, dets, x, y, w, h, ts)
+            self._update_active(cands, ts, self._events, progress,
+                                is_static=is_static)
+        self._pending = []
+        events = sorted(self._events, key=lambda e: e.timestamp)
+        self._events = []
+        self._started = False
+        return self._dedup_events(events, merge_window_s=self._merge_window_s)
 
     def scan(self, video_path: str, progress=None,
              cancel_event=None) -> List[VoiceEvent]:
@@ -124,126 +172,172 @@ class VoiceBubbleScanner:
         if not cap.isOpened():
             logger.warning("无法打开视频做气泡扫描: %s", video_path)
             return []
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
-        frame_skip = max(1, int(round(self._interval * fps)))
-        events: List[VoiceEvent] = []
-        frames_pending: List[Tuple[float, bool, list, Optional[int]]] = []
-        self._active = []
-        self.static_observations = []
-        self.scroll_curve = []
-        scroll_offset = 0.0
-        x, y, w, h = self._roi_box
-        if w <= 0 or h <= 0:
-            cap.release()
-            return []
-
-        fid = 0
-        prev_gray = None
-        pc_win = None
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            if fid % frame_skip != 0:
-                # 跳过帧只需推进解码位置: grab 不做 BGR 转换/取帧, 省一次
-                # 整帧转换与内存拷贝; 帧号/时间戳都按 fid 计算, 结果不变。
-                if not cap.grab():
+        self.start()
+        try:
+            fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+            frame_skip = max(1, int(round(self._interval * fps)))
+            x, y, w, h = self._roi_box
+            if w <= 0 or h <= 0:
+                return []
+            fid = 0
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
                     break
-                fid += 1
-                continue
-            ok, frame = cap.read()
-            if not ok:
-                break
-            ts = fid / fps
-            roi_bgr = frame[y:y + h, x:x + w]
-            # 屏幕是否静止: 相位相关给出帧级纵向运动, 只用来**分类**当前帧是否
-            # 在滚动(静止帧的气泡 y 才与滚动曲线共基准)。累计位移不走这条路,
-            # 快速滚动下它会混叠(实测少记 270px), 仍由 OCR 公共文本行给出。
-            is_static = True
-            chat = roi_bgr[PC_STATIC_SKIP_TOP:, :]
-            if chat.size:
-                g = cv2.cvtColor(chat, cv2.COLOR_BGR2GRAY)
-                if PC_DOWNSCALE > 1:
-                    g = cv2.resize(g, None, fx=1.0 / PC_DOWNSCALE,
-                                   fy=1.0 / PC_DOWNSCALE,
-                                   interpolation=cv2.INTER_AREA)
-                g = g.astype(np.float32)
-                g -= g.mean()
-                if prev_gray is not None and prev_gray.shape == g.shape:
-                    if pc_win is None:
-                        pc_win = cv2.createHanningWindow(
-                            (g.shape[1], g.shape[0]), cv2.CV_32F)
-                    (_dx, dy), resp = cv2.phaseCorrelate(prev_gray, g, pc_win)
-                    is_static = (resp >= PC_STATIC_MIN_RESP
-                                 and abs(dy) <= PC_STATIC_MAX_DY)
-                    # 图像侧滚动信号: 相位相关只够判静止/滚动, 累计位移由多横带
-                    # 模板匹配给出(对气泡动画/局部变化更稳)。静止帧位移≈0, 跳过
-                    # 匹配以省算力; 逐步累计到原始 ROI 像素。
-                    if not is_static:
-                        step = estimate_step_dy(prev_gray, g)
-                        if step is not None:
-                            scroll_offset += -float(step) * PC_DOWNSCALE
-                prev_gray = g
-            self.scroll_curve.append((ts, scroll_offset))
-            bubbles = detect_voice_bubbles(roi_bgr)
-            # 投影回原始帧坐标, 过滤低 voice_score
-            cands = []
-            for b in bubbles:
-                if b.voice_score < self._voice_threshold:
+                if fid % frame_skip != 0:
+                    # 跳过帧只需推进解码位置: grab 不做 BGR 转换/取帧, 省一次
+                    # 整帧转换与内存拷贝; 帧号/时间戳都按 fid 计算, 结果不变。
+                    if not cap.grab():
+                        break
+                    fid += 1
                     continue
-                if is_static:
-                    # 静止帧的原始观测(不参与跨帧身份合并): 只保留**完整可见**的框,
-                    # 贴边截断的框高度失真, 其 y 无法换算成可靠的文档坐标。
-                    if b.y >= 2 and b.y + b.h <= h - 2:
-                        self.static_observations.append({
-                            "t": ts,
-                            "box": (float(x + b.x), float(y + b.y),
-                                    float(b.w), float(b.h)),
-                            "side": b.side,
-                            "voice_score": float(b.voice_score),
-                            "confidence": float(b.confidence),
-                        })
-                bx = VoiceBubble(x + b.x, y + b.y, b.w, b.h, b.side,
-                                 b.confidence, b.voice_score)
-                cands.append(bx)
-            # 元素模型 Voice 补充: 只在静止帧、按间隔抽样调用, 与视觉候选按
-            # IoU 去重后并入(视觉覆盖多皮肤, 模型召回/置信度更稳)。
-            # 任务式模式下先提交不等结果(扫描结束后按帧序合并), 避免逐帧同步
-            # HTTP 把第二遍扫描拖慢; 未启用任务时保持原来的同步检测。
-            job_key = None
-            if (self._element is not None and is_static
-                    and ts - self._last_element_ts >= self._element_interval):
-                self._last_element_ts = ts
-                if self._jobs is not None:
-                    job_key = _SCAN_JOB_KEY_BASE + fid
-                    self._jobs.submit(job_key, roi_bgr)
-                else:
-                    self._merge_element_voice(cands, roi_bgr, x, y, w, h, ts)
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                self.feed_frame(fid / fps, frame[y:y + h, x:x + w],
+                                self._roi_box, fid, progress)
+                fid += 1
+                if total and fid > total:
+                    break
+        finally:
+            cap.release()
+        return self.finish(progress)
+
+    def scan_prefix(self, video_path: str, until_ts: float,
+                    progress=None, cancel_event=None) -> None:
+        """只补扫 [0, until_ts] 前缀(合并解码路径用), 状态与后续喂帧连续。
+
+        预热期主循环用的是 margin ROI, 与定稿 ROI 不同; 这里用定稿 ROI 把前缀
+        按原抽样节奏重扫一遍, 保证气泡坐标/滚动基准与旧「整片第二遍」一致。
+        前缀最多一个预热时长(1.5~5s), 相对整片解码可忽略。
+        """
+        if self._roi_box[2] <= 0 or self._roi_box[3] <= 0:
+            return
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            logger.warning("无法打开视频做气泡前缀扫描: %s", video_path)
+            return
+        try:
+            fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+            frame_skip = max(1, int(round(self._interval * fps)))
+            x, y, w, h = self._roi_box
+            fid = 0
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                ts = fid / fps
+                if ts > until_ts + 1e-6:
+                    break
+                if fid % frame_skip != 0:
+                    if not cap.grab():
+                        break
+                    fid += 1
+                    continue
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                self.feed_frame(ts, frame[y:y + h, x:x + w],
+                                self._roi_box, fid, progress)
+                fid += 1
+        finally:
+            cap.release()
+
+    # ------------------------------------------------------------------
+    # 驱动方式二: 流式喂帧(主流水线复用已解码帧)
+    # ------------------------------------------------------------------
+    def feed_frame(self, ts: float, roi_bgr: np.ndarray, roi_box: ROI_TYPE,
+                   frame_index: int, progress=None) -> None:
+        """喂入一个已解码并裁剪好的 ROI 帧。
+
+        roi_box 为该帧裁剪用的 ROI 原点/尺寸; 自适应 ROI 换版后自动重新起算
+        相位相关基准(全帧坐标不受影响)。
+        """
+        if not self._started:
+            self.start()
+        self._process_frame(float(ts), roi_bgr,
+                            tuple(int(v) for v in roi_box),
+                            int(frame_index), progress)
+
+    def _process_frame(self, ts: float, roi_bgr: np.ndarray, roi_box: ROI_TYPE,
+                       frame_index: int, progress=None) -> None:
+        x, y, w, h = roi_box
+        if w <= 0 or h <= 0 or roi_bgr is None or not roi_bgr.size:
+            return
+        if self._prev_roi is not None and tuple(self._prev_roi) != (x, y, w, h):
+            # ROI 换版(预热→稳态): 裁剪尺寸/基准变了, 上一帧灰度作废
+            self._prev_gray = None
+        self._prev_roi = (x, y, w, h)
+        # 屏幕是否静止: 相位相关给出帧级纵向运动, 只用来**分类**当前帧是否
+        # 在滚动(静止帧的气泡 y 才与滚动曲线共基准)。累计位移不走这条路,
+        # 快速滚动下它会混叠(实测少记 270px), 仍由 OCR 公共文本行给出。
+        is_static = True
+        chat = roi_bgr[PC_STATIC_SKIP_TOP:, :]
+        if chat.size:
+            g = cv2.cvtColor(chat, cv2.COLOR_BGR2GRAY)
+            if PC_DOWNSCALE > 1:
+                g = cv2.resize(g, None, fx=1.0 / PC_DOWNSCALE,
+                               fy=1.0 / PC_DOWNSCALE,
+                               interpolation=cv2.INTER_AREA)
+            g = g.astype(np.float32)
+            g -= g.mean()
+            prev_gray = self._prev_gray
+            if prev_gray is not None and prev_gray.shape == g.shape:
+                if self._pc_win is None:
+                    self._pc_win = cv2.createHanningWindow(
+                        (g.shape[1], g.shape[0]), cv2.CV_32F)
+                (_dx, dy), resp = cv2.phaseCorrelate(
+                    prev_gray, g, self._pc_win)
+                is_static = (resp >= PC_STATIC_MIN_RESP
+                             and abs(dy) <= PC_STATIC_MAX_DY)
+                # 图像侧滚动信号: 相位相关只够判静止/滚动, 累计位移由多横带
+                # 模板匹配给出(对气泡动画/局部变化更稳)。静止帧位移≈0, 跳过
+                # 匹配以省算力; 逐步累计到原始 ROI 像素。
+                if not is_static:
+                    step = estimate_step_dy(prev_gray, g)
+                    if step is not None:
+                        self._scroll_offset += -float(step) * PC_DOWNSCALE
+            self._prev_gray = g
+        self.scroll_curve.append((ts, self._scroll_offset))
+        bubbles = detect_voice_bubbles(roi_bgr)
+        # 投影回原始帧坐标, 过滤低 voice_score
+        cands = []
+        for b in bubbles:
+            if b.voice_score < self._voice_threshold:
+                continue
+            if is_static:
+                # 静止帧的原始观测(不参与跨帧身份合并): 只保留**完整可见**的框,
+                # 贴边截断的框高度失真, 其 y 无法换算成可靠的文档坐标。
+                if b.y >= 2 and b.y + b.h <= h - 2:
+                    self.static_observations.append({
+                        "t": ts,
+                        "box": (float(x + b.x), float(y + b.y),
+                                float(b.w), float(b.h)),
+                        "side": b.side,
+                        "voice_score": float(b.voice_score),
+                        "confidence": float(b.confidence),
+                    })
+            bx = VoiceBubble(x + b.x, y + b.y, b.w, b.h, b.side,
+                             b.confidence, b.voice_score)
+            cands.append(bx)
+        # 元素模型 Voice 补充: 只在静止帧、按间隔抽样调用, 与视觉候选按
+        # IoU 去重后并入(视觉覆盖多皮肤, 模型召回/置信度更稳)。
+        # 任务式模式下先提交不等结果(扫描结束后按帧序合并), 避免逐帧同步
+        # HTTP 拖慢扫描; 未启用任务时保持同步检测。
+        job_key = None
+        if (self._element is not None and is_static
+                and ts - self._last_element_ts >= self._element_interval):
+            self._last_element_ts = ts
             if self._jobs is not None:
-                # 统一延后到扫描结束: 元素结果需要整批任务完成, 逐帧块等反而慢
-                frames_pending.append((ts, is_static, cands, job_key))
+                job_key = _SCAN_JOB_KEY_BASE + frame_index
+                self._jobs.submit(job_key, roi_bgr)
             else:
-                self._update_active(cands, ts, events, progress,
-                                    is_static=is_static)
-            fid += 1
-            if total and fid > total:
-                break
-        cap.release()
-        # 任务式结果回填: 按原帧序合并元素模型 Voice 框并推进状态机, 保证事件
-        # 顺序与同步路径一致; 超出等待预算的帧只用视觉候选(召回略降不阻塞)。
-        if frames_pending:
-            deadline = time.time() + self._element_wait
-            for ts, is_static, cands, job_key in frames_pending:
-                if job_key is not None:
-                    remain = max(0.0, deadline - time.time())
-                    dets = (self._jobs.element_result(job_key, timeout=remain)
-                            if remain > 0 else None)
-                    if dets:
-                        self._merge_element_dets(cands, dets, x, y, w, h, ts)
-                self._update_active(cands, ts, events, progress,
-                                    is_static=is_static)
-        events.sort(key=lambda e: e.timestamp)
-        return self._dedup_events(events, merge_window_s=self._merge_window_s)
+                self._merge_element_voice(cands, roi_bgr, x, y, w, h, ts)
+        if self._jobs is not None:
+            # 统一延后到扫描结束: 元素结果需要整批任务完成, 逐帧块等反而慢
+            self._pending.append((ts, is_static, cands, job_key, (x, y, w, h)))
+        else:
+            self._update_active(cands, ts, self._events, progress,
+                                is_static=is_static)
 
     def _merge_element_voice(self, cands: List[VoiceBubble], roi_bgr,
                              ox: int, oy: int, roi_w: int, roi_h: int,

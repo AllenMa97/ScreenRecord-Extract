@@ -27,7 +27,8 @@ from typing import List, Optional
 import numpy as np
 
 from .asr_client import AsrClient
-from .audio_loader import decode_audio, extract_segment, has_audio_track
+from .audio_loader import (decode_audio, extract_segment, has_audio_track,
+                           load_pcm_wav)
 from .data_types import VoiceEvent
 
 
@@ -67,18 +68,23 @@ class VoiceExtractor:
     # ------------------------------------------------------------------
     def extract(self, video_path: str, events: List[VoiceEvent],
                 out_dir: str = "voices", transcribe: bool = True,
-                side_meta: Optional[dict] = None) -> List[ExtractedVoice]:
+                side_meta: Optional[dict] = None,
+                pcm_path: Optional[str] = None) -> List[ExtractedVoice]:
         """按事件切出逐条语音并落盘, 可选逐条转写。
 
         side_meta: {side: category} 的映射, 例如 {'发': 'victim', '收': 'suspect'},
                    用于给每条语音打业务标签(声纹建档侧会用到)。默认 '发'/'收'。
+        pcm_path: 可选; 转写阶段落盘的16k单声道wav。存在则直接复用, 免去把
+                   整条音轨再解码一遍。
         """
         os.makedirs(out_dir, exist_ok=True)
 
-        if not has_audio_track(video_path):
-            return []
-
-        decoded = decode_audio(video_path, target_rate=self._sample_rate)
+        decoded = load_pcm_wav(pcm_path, target_rate=self._sample_rate) \
+            if pcm_path else None
+        if decoded is None:
+            if not has_audio_track(video_path):
+                return []
+            decoded = decode_audio(video_path, target_rate=self._sample_rate)
         if not decoded.has_audio or decoded.samples.size == 0 or not events:
             return []
 

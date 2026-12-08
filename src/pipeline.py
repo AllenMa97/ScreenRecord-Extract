@@ -327,9 +327,13 @@ class ExtractionPipeline:
         self._ocr_text_hits: List[object] = []           # 正文行(质量门用)
         self._ocr_duration_hits: List[object] = []       # 时长标签(反证用)
         self._audio_error: Optional[Exception] = None
-        # 第二遍视觉扫描(语音气泡)与主循环并行: 预热ROI定稿后启动
+        # 转写阶段落盘的16k单声道PCM(供逐条语音切段复用, 免二次解码音轨)
+        self._audio_pcm_path: Optional[str] = None
+        # 第二遍视觉扫描(语音气泡): 与主循环共用解码帧; 预热ROI定稿前用终版
+        # ROI补扫前缀, 之后由采样器按抽样节奏喂帧(不再重复解码整片视频)。
         self._video_path: str = ""
-        self._voice_thread: Optional[threading.Thread] = None
+        self._voice_scanner = None
+        self._scan_hook_attached: bool = False
         self._vision_events: List[object] = []
 
         # 抽帧诊断保存
@@ -518,6 +522,13 @@ class ExtractionPipeline:
         # 音频侧: 后台线程并行转写(解码+VAD+ASR, 与视觉OCR重叠进行, 不拖慢墙钟)
         if self._audio_enabled:
             self._start_audio_background(video_path)
+            # 语音气泡扫描器: 与主循环共用解码帧(免第二遍整片解码)
+            try:
+                self._init_voice_scanner()
+            except Exception as e:
+                self._voice_scanner = None
+                self._logger.log("pipeline", "warning",
+                                 f"语音气泡扫描器初始化失败: {e}")
 
         # 主处理循环(并行流水线)
         self._run_pipeline()
@@ -700,6 +711,10 @@ class ExtractionPipeline:
         # Report audio-phase start first so the UI can show the audio bar at once
         self._emit("audio_progress", phase="vad", done=0, total=0,
                    detail="分析语音段")
+        # 转写解出的PCM落一份wav: 逐条语音切段直接复用, 不再整轨解码第二遍
+        self._audio_pcm_path = (
+            os.path.join(self._output_dir, "cache", "audio_16k.wav")
+            if self._output_dir else None)
 
         def _worker():
             try:
@@ -708,6 +723,7 @@ class ExtractionPipeline:
                     max_segment_seconds=max_seg,
                     max_request_bytes=getattr(client, "max_request_bytes", None),
                     concurrency=concurrency,
+                    pcm_wav_path=self._audio_pcm_path,
                     # 删除会话时取消: 不再调度剩余 ASR 段, 避免占用 ASR/GPU
                     is_cancelled=lambda: self._cancel.is_set(),
                     # VAD 分段后逐段 ASR 的进度(done/total = 已转写段数/总段数)
@@ -731,9 +747,10 @@ class ExtractionPipeline:
         self._audio_thread.start()
 
     def _scan_voice_bubbles(self, video_path: str) -> None:
-        """用终版ROI对视频做第二遍抽样, 收集语音气泡出现事件(配对锚点)。
+        """收集语音气泡出现事件(音频配对锚点)。
 
         视觉形状检测 + OCR时长标签信号混合: OCR(主, 高召回)兜底视觉漏检。
+        视觉扫描已随主循环复用解码帧完成; 扫描器未初始化时回退到独立整片扫描。
         """
         cfg = self._audio_cfg
         if not cfg.get("bubble_enabled", True):
@@ -744,14 +761,89 @@ class ExtractionPipeline:
         self._audio_events = []
         if not roi_box:
             return
-        # 视觉扫描已由 _start_voice_vision 并行完成; 未启动(未做预热校准等)
-        # 时在这里补跑。OCR 佐证必须在主循环结束后做(缓存文件此时才完整)。
-        if self._voice_thread is None:
+        scanner = self._voice_scanner
+        if scanner is None or not self._scan_hook_attached:
+            # 未随主循环扫描(如视频短到预热未完成): 回退独立整片扫描
             self._run_voice_vision(video_path)
         else:
-            self._voice_thread.join()
-            self._voice_thread = None
+            vision_events = scanner.finish()
+            # 静止帧的逐帧原始检测: 供 `cluster_static_observations` 在合并阶段按
+            # 文档坐标重建气泡清单(跨帧身份跟踪在滚动式录屏上会错接)。
+            self._vision_events = list(vision_events)
+            self._static_obs = list(scanner.static_observations)
+            self._scroll_curve_img = list(scanner.scroll_curve)
         self._merge_voice_ocr(video_path)
+
+    def _init_voice_scanner(self) -> None:
+        """初始化气泡扫描器: 扫描帧由主循环喂入, 不再单开一路解码。"""
+        cfg = self._audio_cfg
+        if not cfg.get("bubble_enabled", True):
+            return
+        roi_box = getattr(self._roi_manager, "roi_box", None)
+        if not roi_box:
+            return
+        element_detector = None
+        if cfg.get("voice_yolo_enabled", True):
+            element_detector = YoloElementDetector(cfg)
+        self._voice_scanner = VoiceBubbleScanner(
+            roi_box=tuple(int(v) for v in roi_box),
+            # 默认 0.55 是针对旧渲染(波形条)调的; 新视觉拟真 UI 下真实气泡
+            # voice_score 集中在 0.50~0.55(喇叭图标+真实颜色), 再用 0.55 就会
+            # 把首条滞后 10s 以上(见 v3_realui vs v3_synth 的首事件时间差)。
+            # 降到 0.45 留冗余, 同时保留低置信度 UI chrome 的抑制能力。
+            voice_threshold=self._safe_float(cfg, "bubble_threshold", 0.45),
+            sample_interval_s=self._safe_float(
+                cfg, "bubble_sample_interval_s", 0.2),
+            element_detector=element_detector,
+            element_interval_s=self._safe_float(
+                cfg, "voice_yolo_interval_s", 0.4),
+            # 元素模型走任务式批量预取: 逐帧同步实测约150ms/次; 预取未就绪/
+            # 失败时自动只用视觉候选。
+            element_jobs=self._yolo_jobs if element_detector is not None else None,
+            element_wait_s=self._safe_float(
+                cfg, "voice_yolo_job_wait_s", 30.0),
+        )
+        self._voice_scanner.start()
+        if not self._cal_enabled:
+            # 无预热校准: ROI 不会再变, 从首帧开始直接喂帧
+            self._attach_scan_hook()
+
+    def _attach_scan_hook(self) -> None:
+        """挂上扫描帧回调: 采样器按抽样节奏把已解码帧喂给气泡扫描器。"""
+        if self._voice_scanner is None or self._sampler is None:
+            return
+        self._sampler.set_scan_hook(
+            self._on_scan_frame,
+            interval_s=self._safe_float(
+                self._audio_cfg, "bubble_sample_interval_s", 0.2))
+        self._scan_hook_attached = True
+
+    def _on_scan_frame(self, ts: float, video_index: int,
+                       roi_frame, roi_box) -> None:
+        scanner = self._voice_scanner
+        if scanner is None or self._cancel.is_set():
+            return
+        scanner.feed_frame(ts, roi_frame, roi_box, video_index)
+
+    def _scan_voice_prefix(self, until_ts: float) -> None:
+        """ROI定稿后: 用终版ROI补扫预热前缀, 再接上主循环喂帧。
+
+        预热期主循环用的是 margin ROI, 与定稿 ROI 不同; 前缀单独用终版ROI
+        重扫(≤预热时长), 保证坐标/滚动基准与旧「整片第二遍」一致。
+        """
+        scanner = self._voice_scanner
+        if scanner is None:
+            return
+        roi_box = getattr(self._roi_manager, "roi_box", None)
+        if roi_box:
+            scanner.set_roi_box(tuple(int(v) for v in roi_box))
+        try:
+            scanner.scan_prefix(self._video_path, until_ts,
+                                cancel_event=self._cancel)
+        except Exception as e:
+            self._logger.log("pipeline", "warning",
+                             f"语音气泡前缀扫描失败: {e}")
+        self._attach_scan_hook()
 
     def _run_voice_vision(self, video_path: str) -> None:
         """第二遍视觉扫描: 固定间隔抽样检测语音气泡(不读 OCR 缓存)。"""
@@ -789,30 +881,6 @@ class ExtractionPipeline:
         self._vision_events = list(vision_events)
         self._static_obs = list(scanner.static_observations)
         self._scroll_curve_img = list(scanner.scroll_curve)
-
-    def _start_voice_vision(self) -> None:
-        """预热/ROI 定稿后启动第二遍视觉扫描, 与主处理循环并行。
-
-        主循环大部分时间在等 OCR 网络返回, 把约10s的逐帧视觉计算藏进等待
-        窗口; 结果不变, 只是墙钟被压缩。取消时线程随进程退出, 不阻塞。
-        """
-        if not self._audio_enabled or self._voice_thread is not None:
-            return
-        if not self._audio_cfg.get("bubble_enabled", True):
-            return
-        if not getattr(self._roi_manager, "roi_box", None):
-            return
-        self._voice_thread = threading.Thread(
-            target=self._voice_vision_worker, daemon=True,
-            name="voice-vision")
-        self._voice_thread.start()
-
-    def _voice_vision_worker(self) -> None:
-        try:
-            self._run_voice_vision(self._video_path)
-        except Exception as e:
-            self._logger.log("pipeline", "warning",
-                             f"语音气泡视觉扫描失败: {e}")
 
     def _merge_voice_ocr(self, video_path: str) -> None:
         """视觉结果 + OCR时长标签/正文门合并, 生成最终语音事件。"""
@@ -1004,14 +1072,20 @@ class ExtractionPipeline:
                 try:
                     if item is None:
                         break
-                    fname, roi_frame, index = item
-                    if roi_frame is not None:
-                        ok, buf = cv2.imencode(
-                            ".jpg", roi_frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
-                        if ok:
+                    fname, payload, index = item
+                    if payload is not None:
+                        # payload 可能是缓存好的JPEG字节(免二次编码)或原始帧
+                        if isinstance(payload, (bytes, bytearray)):
+                            data = bytes(payload)
+                        else:
+                            ok, buf = cv2.imencode(
+                                ".jpg", payload,
+                                [cv2.IMWRITE_JPEG_QUALITY, 85])
+                            data = buf.tobytes() if ok else None
+                        if data:
                             with open(os.path.join(self._frames_dir, fname),
                                       "wb") as f:
-                                f.write(buf.tobytes())
+                                f.write(data)
                     if fh is not None:
                         fh.write(json.dumps(index, ensure_ascii=False) + "\n")
                         if time.time() - last_flush >= 1.0:
@@ -1043,20 +1117,23 @@ class ExtractionPipeline:
             print(f"[抽帧] 写盘队列满, 丢弃{self._frame_write_dropped}条诊断记录",
                   flush=True)
 
-    def _save_sampled_frame(self, fd: FrameData, verdict: str) -> None:
+    def _save_sampled_frame(self, fd: FrameData, verdict: str,
+                            jpeg_bytes: Optional[bytes] = None) -> None:
         """保存采样帧ROI图(诊断用)
         dup/blur帧与上一张OCR帧近乎相同, 不写图像文件(仅写索引), 避免磁盘
-        堆积大量重复诊断图。
+        堆积大量重复诊断图。jpeg_bytes 为已编码好的同一帧JPEG(OCR帧缓存),
+        传入则直接落盘, 免一次重复 imencode。
         """
         if not self._frames_dir or self._frame_writer_queue is None:
             return
         fname = (f"f{fd.frame_id:04d}_t{fd.timestamp:.2f}s_"
                  f"{fd.sampling_state}_{verdict}.jpg")
         # 跳过去的帧不写图(与上一张OCR帧近乎相同), 只写索引
-        roi = None if verdict in ("dup", "blur", "thinned", "suppressed",
-                                  "settle_skip") else fd.roi_frame
+        skip = verdict in ("dup", "blur", "thinned", "suppressed",
+                           "settle_skip")
+        payload = None if skip else (jpeg_bytes or fd.roi_frame)
         try:
-            self._frame_writer_queue.put_nowait((fname, roi, {
+            self._frame_writer_queue.put_nowait((fname, payload, {
                 "frame_id": fd.frame_id,
                 "timestamp": round(fd.timestamp, 3),
                 "state": fd.sampling_state,
@@ -2032,7 +2109,8 @@ class ExtractionPipeline:
                          content_h16, fd.pc_state)
                     )
                     self._inc_stats("ocr_content_reused", 1)
-                    self._save_sampled_frame(fd, "ocr_reused")
+                    self._save_sampled_frame(fd, "ocr_reused",
+                                             jpeg_bytes=_jpeg)
                     self._last_ocr_gray = fd.gray_small.copy()
                     self._last_ocr_ts = ts
                     self._frame_value.update_reference(fd.gray_small)
@@ -2048,7 +2126,6 @@ class ExtractionPipeline:
 
             # 需要OCR: 交给worker池(有界队列背压)
             print(f"[OCR] 帧{fid} ({ts:.1f}s): 正在识别...", flush=True)
-            self._save_sampled_frame(fd, "ocr")
             self._last_ocr_gray = fd.gray_small.copy()
             self._last_ocr_ts = ts
             self._frame_value.update_reference(fd.gray_small)
@@ -2057,7 +2134,9 @@ class ExtractionPipeline:
             self._frame_roi[fid] = (int(fd.roi_box[0]), int(fd.roi_box[1]))
             _jpeg = self._sampler.cache_roi_frame(fid, fd.roi_frame)
             self._prefetch_yolo(fid, fd.roi_frame, _jpeg)
-            self._submit_queue.put((fd.roi_frame, fid, ts, dedup_result))
+            # 诊断图直接复用缓存JPEG字节(同一份编码), 免二次 imencode
+            self._save_sampled_frame(fd, "ocr", jpeg_bytes=_jpeg)
+            self._submit_queue.put((fd.roi_frame, fid, ts, dedup_result, _jpeg))
             self._ocr_expected += 1
             self._verdicts.put((fid, "ocr", ts, dedup_result, fd.mae_value,
                                 content_h16, fd.pc_state))
@@ -2090,7 +2169,6 @@ class ExtractionPipeline:
             return
         fid, ts = fd.frame_id, fd.timestamp
         print(f"[OCR] 帧{fid} ({ts:.1f}s): 正在识别...", flush=True)
-        self._save_sampled_frame(fd, "ocr")
         self._last_ocr_gray = fd.gray_small.copy()
         self._last_ocr_ts = ts
         self._frame_value.update_reference(fd.gray_small)
@@ -2098,7 +2176,8 @@ class ExtractionPipeline:
         self._frame_roi[fid] = (int(fd.roi_box[0]), int(fd.roi_box[1]))
         _jpeg = self._sampler.cache_roi_frame(fid, fd.roi_frame)
         self._prefetch_yolo(fid, fd.roi_frame, _jpeg)
-        self._submit_queue.put((fd.roi_frame, fid, ts, dedup_result))
+        self._save_sampled_frame(fd, "ocr", jpeg_bytes=_jpeg)
+        self._submit_queue.put((fd.roi_frame, fid, ts, dedup_result, _jpeg))
         self._ocr_expected += 1
         self._verdicts.put((fid, "ocr", ts, dedup_result, fd.mae_value,
                             None, fd.pc_state))
@@ -2138,7 +2217,7 @@ class ExtractionPipeline:
                 if len(batch) > 1:
                     self._ocr_batch(batch)
                 else:
-                    roi, fid, ts, _ = batch[0]
+                    roi, fid, ts, _, jpeg = batch[0]
                     try:
                         if fid in self._ocr_cache:
                             # 断点续传: 命中缓存, 跳过OCR调用
@@ -2152,7 +2231,8 @@ class ExtractionPipeline:
                                     self._inflight_cond.wait(timeout=0.2)
                                 self._inflight += 1
                             try:
-                                job_id = self._ocr_client.submit(roi, fid, ts)
+                                job_id = self._ocr_client.submit(
+                                    roi, fid, ts, jpeg_bytes=jpeg)
                             except Exception:
                                 with self._inflight_cond:
                                     self._inflight -= 1
@@ -2166,7 +2246,8 @@ class ExtractionPipeline:
                         else:
                             # 本地/mock: 同步识别, 直接写结果
                             self._inc_stats("ocr_calls_made", 1)
-                            lines = self._ocr_client.recognize(roi, fid, ts)
+                            lines = self._ocr_client.recognize(
+                                roi, fid, ts, jpeg_bytes=jpeg)
                             self._store_result(fid, lines)
                     except Exception as e:
                         self._logger.log("pipeline", "ocr_submit_error",
@@ -2177,8 +2258,8 @@ class ExtractionPipeline:
                 self._logger.log("pipeline", "ocr_submit_error",
                                  f"批量OCR失败({len(batch)}帧) / "
                                  f"batch OCR failed: {e}")
-                for _, fid, _, _ in batch:
-                    self._store_result(fid, [], failed=True)
+                for it in batch:
+                    self._store_result(it[1], [], failed=True)
             finally:
                 for _ in batch:
                     self._submit_queue.task_done()
@@ -2189,12 +2270,13 @@ class ExtractionPipeline:
     def _ocr_batch(self, batch) -> None:
         """local_http 批量识别: 缓存命中直接复用, 其余合并为一次请求。"""
         calls = []
-        for roi, fid, ts, _ in batch:
+        for item in batch:
+            roi, fid, ts = item[0], item[1], item[2]
             if fid in self._ocr_cache:
                 self._inc_stats("ocr_cache_hit", 1)
                 self._store_result(fid, self._ocr_cache[fid])
             else:
-                calls.append((roi, fid, ts))
+                calls.append((roi, fid, ts, item[4] if len(item) > 4 else None))
         if not calls:
             return
         self._inc_stats("ocr_calls_made", len(calls))
@@ -2205,7 +2287,8 @@ class ExtractionPipeline:
                              f"批量OCR失败({len(calls)}帧) / "
                              f"batch OCR failed: {e}")
             results = {}
-        for _, fid, _ in calls:
+        for item in calls:
+            fid = item[1]
             self._store_result(fid, results.get(fid, []),
                                failed=(fid not in results))
 
@@ -2781,9 +2864,9 @@ class ExtractionPipeline:
         if (self._warmup_count >= self._cal_min_frames
                 and (self._warmup_saw_change
                      or self._warmup_count >= self._cal_max_frames)):
-            self._finalize_calibration()
+            self._finalize_calibration(frame_data.timestamp)
 
-    def _finalize_calibration(self) -> None:
+    def _finalize_calibration(self, until_ts: float = 0.0) -> None:
         """结束预热并校准各模块阈值"""
         self._warmup_done = True
         self._sampler.finalize_calibration()
@@ -2812,8 +2895,9 @@ class ExtractionPipeline:
                          f"new={self._visual_dedup.current_new_threshold:.0f}")
         print(f"[进度] 预热结束(采样{self._warmup_count}帧), 阈值已校准, 进入稳态处理",
               flush=True)
-        # ROI 已定稿: 第二遍视觉扫描立即并行启动, 藏在后续 OCR 网络等待里
-        self._start_voice_vision()
+        # ROI 已定稿: 用终版ROI补扫前缀, 之后由主循环按抽样节奏喂帧
+        # (气泡扫描不再单独解码整片视频)
+        self._scan_voice_prefix(until_ts)
         self._emit("stage", stage="steady",
                    detail=f"稳态处理(预热{self._warmup_count}帧, dup阈值="
                           f"{self._visual_dedup.current_dup_threshold:.0f})")
@@ -2872,6 +2956,11 @@ class ExtractionPipeline:
     @property
     def stats(self) -> dict:
         return self._stats
+
+    @property
+    def audio_pcm_path(self) -> Optional[str]:
+        """转写阶段落盘的16k PCM(供逐条语音切段复用, 免二次解码音轨)。"""
+        return self._audio_pcm_path
 
     @property
     def logger(self) -> BehaviorLogger:

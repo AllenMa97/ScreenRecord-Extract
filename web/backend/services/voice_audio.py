@@ -22,6 +22,16 @@ from . import session_store as store
 VOICES_DIR = "voices"   # 相对 output_dir 的目录名
 
 
+def _discard_file(path: Optional[str]) -> None:
+    """删除用完的临时缓存(不存在/失败都忽略)。"""
+    if not path:
+        return
+    try:
+        Path(path).unlink()
+    except OSError:
+        pass
+
+
 def clean_voices(out_dir: Path) -> None:
     """清理上次提取产生的逐条语音 / Clear previous per-voice wavs."""
     d = out_dir / VOICES_DIR
@@ -30,14 +40,17 @@ def clean_voices(out_dir: Path) -> None:
 
 
 def build_voice_audio(sid: str, video_path: str,
-                      result: Dict) -> Dict:
+                      result: Dict, pcm_path: Optional[str] = None) -> Dict:
     """按 result.voice_events 切出逐条语音并回填 audio_url(原地修改并返回 result)。
 
     幂等: 无视频/无事件/无音轨均安全返回原 result。切段落盘到 output/voices/,
     随后把每个事件补上 audio_url("/api/sessions/{sid}/voices/{file}")。
+    pcm_path: 转写阶段落盘的16k PCM; 传入则切段直接复用, 免二次解码音轨。
+              用完即删(临时缓存)。
     """
     events = result.get("voice_events") or []
     if not events or not video_path:
+        _discard_file(pcm_path)
         return result
 
     # 转回 VoiceEvent 对象供 VoiceExtractor 使用(带 OCR 时长/坐标/收发)
@@ -57,8 +70,13 @@ def build_voice_audio(sid: str, video_path: str,
 
     out = store.output_dir(sid) / VOICES_DIR
     ex = VoiceExtractor()  # 不转写(转写已在 report_merge 完成), 只做切片落盘
-    extracted: List[ExtractedVoice] = ex.extract(
-        video_path, ve_events, out_dir=str(out), transcribe=False)
+    try:
+        extracted: List[ExtractedVoice] = ex.extract(
+            video_path, ve_events, out_dir=str(out), transcribe=False,
+            pcm_path=pcm_path)
+    finally:
+        # 临时PCM只服务于切段, 用完即删(下次运行会重新生成)
+        _discard_file(pcm_path)
 
     # 按 index(1-based) 映射回 result 的 voice_events(事件已按时间排序)
     by_index = {r.index: r for r in extracted}

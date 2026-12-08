@@ -155,8 +155,11 @@ class ExtractionManager:
         # 提取完成后: 按 voice_events 切出逐条语音 wav 并回填 audio_url,
         # 供前端"找到并审听"每条语音(voice_audio.build_voice_audio 幂等)。
         # Post-extract: slice each voice message into a wav and attach audio_url.
+        # pcm_path: 转写阶段已解出的PCM, 切段直接复用, 免二次解码整条音轨。
         try:
-            voice_audio.build_voice_audio(sid, str(video), result)
+            voice_audio.build_voice_audio(
+                sid, str(video), result,
+                pcm_path=getattr(pipeline, "audio_pcm_path", None))
         except Exception as exc:  # noqa: BLE001 - 语音切片失败不阻断结果保存
             import logging
             logging.getLogger(__name__).warning("逐条语音切片失败: %s", exc)

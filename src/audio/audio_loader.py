@@ -9,6 +9,9 @@ OpenCV 也只读视频帧。因此音轨解码统一走 PyAV 打包的完整 FFm
 """
 from __future__ import annotations
 
+import wave
+from typing import Optional
+
 import numpy as np
 import av
 
@@ -80,6 +83,29 @@ def decode_audio(path: str, target_rate: int = 16000) -> AudioDecoded:
     return AudioDecoded(samples=samples,
                         sample_rate=target_rate,
                         audio_duration=len(samples) / float(target_rate),
+                        has_audio=True)
+
+
+def load_pcm_wav(path: str, target_rate: int = 16000
+                 ) -> Optional[AudioDecoded]:
+    """读取转写阶段落盘的 16bit 单声道 wav, 免去再次解码整条音轨。
+
+    仅当格式/采样率与期望一致时复用; 否则返回 None, 调用方回退 decode_audio。
+    """
+    try:
+        with wave.open(str(path), "rb") as w:
+            if w.getnchannels() != 1 or w.getsampwidth() != 2:
+                return None
+            sr = w.getframerate()
+            if sr != target_rate:
+                return None
+            raw = w.readframes(w.getnframes())
+    except (OSError, wave.Error):
+        return None
+    pcm16 = np.frombuffer(raw, dtype=np.int16)
+    samples = pcm16.astype(np.float64) / 32768.0
+    return AudioDecoded(samples=samples, sample_rate=sr,
+                        audio_duration=len(samples) / float(sr),
                         has_audio=True)
 
 
