@@ -1,0 +1,616 @@
+# ==============================================================================
+# 手机录屏内容提取 - 配置文件 / Screen Recorder Content Extraction - Config
+# ==============================================================================
+
+video:
+  input_path: "videos"              # 视频输入路径(文件或目录) / Video input path (file or dir) (留空则用--video / empty => use --video)
+
+audio:
+  # 音频侧: 提取视频音轨(或独立音频文件) → VAD切段 → 语音转文字(带视频时间轴锚点)
+  # Audio side: extract track (or audio file) → VAD → STT (video-time anchored).
+  enabled: true
+  # 本地 ASR 服务(与OCR同一服务): POST {api_endpoint} {"wav_path": "<本机绝对路径>"}
+  # 7424 服务契约: /api/v1/asr/transcribe → {"code":200,"data":{"text":"..."}}
+  mode: "local_http"
+  api_endpoint: "http://127.0.0.1:7424/api/v1/asr/transcribe"
+  # OpenAI 兼容模式备用(base_url + /audio/transcriptions)
+  base_url: "http://127.0.0.1:7424/v1"
+  api_key: "local"                    # 本地服务可填任意非空值 / any non-empty value for local
+  model: "sensevoice-small"          # ASR模型名 / ASR model name
+  sample_rate: 16000                 # 解码/转写采样率(Hz) / Resample target rate
+  max_segment_seconds: 360           # 单请求最长语音段(秒), 更长则硬切防服务端OOM
+  concurrency: 2                     # 并发转写请求数(GPUStack显存有限, 保守) / ASR concurrency
+  # 视觉语音气泡检测(作为音频→聊天配对的时间锚点) / visual voice-bubble scan
+  bubble_enabled: true
+  bubble_threshold: 0.45             # VoiceBubble.voice_score 阈值(过滤误检)
+  # 元素模型补充语音判定: 调 AiServer /api/v1/yolo/element 的 Voice 类, 与视觉
+  # 波形检测按 IoU 去重合并(视觉覆盖多 App 皮肤, 模型召回/置信度更稳)。仅在
+  # 静止帧按间隔抽样调用以控制耗时; 服务不可用时熔断冷却。
+  # Element-model voice cue: merge YOLO "Voice" boxes with the visual waveform
+  # detector (IoU-deduped), sampled on static frames only.
+  voice_yolo_enabled: true
+  voice_yolo_endpoint: "http://127.0.0.1:7424/api/v1/yolo/element"
+  voice_yolo_conf: 0.25
+  voice_yolo_interval_s: 0.4         # 元素模型调用最小间隔(秒) / min call interval
+  voice_yolo_timeout: 30
+  voice_yolo_cooldown: 60
+  # 第二遍语音扫描的元素模型可走任务式批量(见 bubble_detector.job_enabled):
+  # 扫描时提交、扫描结束按帧序取结果; 这里是整批结果最多等待秒数, 超时则
+  # 该帧只用视觉候选, 不阻塞出结果。
+  voice_yolo_job_wait_s: 30
+  bubble_sample_interval_s: 0.2      # 第二遍扫描抽样间隔(秒) / scan frame interval
+  bubble_merge_window_s: 1.2         # 同一物理气泡重复发射的事件合并窗(秒)。检测层已
+                                     # 足够(重复发射≈每0.2~0.6s一次), 过大(如2.0)会把
+                                     # 相邻同侧的不同语音误并, 召回丢失; 过小(<1.0)会把
+                                     # 同一条语音按回声/轻微滚动切碎。1.2 实测最贴肉眼计数。
+                                     # Merge window for duplicate emissions of the same
+                                     # physical bubble. A large value (2.0) merges two
+                                     # adjacent distinct voice messages → recall loss;
+                                     # too small fragments one message. 1.2 matches count.
+  match_gap_s: 1.5                   # 气泡时刻↔音频段 配对最大时间容差(秒)
+  order_align: auto                  # 配对策略 / pairing strategy:
+                                     #   auto(默认) 命中"预置静态聊天+音频叠加播放"场景时
+                                     #     改走**内容顺序对齐**(第 k 段音频 ↔ 聊天顺序第 k 条
+                                     #     气泡), 方向取气泡屏幕位置; 其它场景仍按时间就近配对。
+                                     #   on  强制顺序对齐; off 关闭(始终按时间配对)。
+                                     # auto: fall back to content-order alignment for
+                                     # pre-populated static-chat + overlaid-audio recordings.
+  inject_chat: true                  # 是否把语音消息行注入聊天段落content / inject voice lines
+
+sampling:
+  # 保召回自适应步长采样 / Recall-first adaptive-step sampling.
+  # 采样是唯一无法被下游兜底的环节: 变化立即密集采样, 静止确认后渐进快进省CPU;
+  # 任何变化信号立即回到逐帧。宁杀错勿放过, 冗余交给OCR后去重/合并。
+  # Sampling cannot be recovered downstream: changes trigger dense sampling,
+  # confirmed static periods gradually fast-forward (CPU saving); any change
+  # snaps back to per-frame.
+  # 以下参数仅用于状态监测/预热校准/快进节奏 / Only for telemetry, calibration
+  # and fast-forward pacing.
+  static_floor: 2.0            # 唯一绝对常数: v低于此视为静止 / Static floor
+  adapt_window: 120            # 自适应窗口(帧数) / Adaptation window (frames)
+  static_percentile: 30        # T1 = p30(v窗口) / Static threshold percentile
+  active_percentile: 75        # T2 = p75(v窗口) / Active threshold percentile
+  static_confirm_seconds: 0.25  # 连续静止多久(秒)后进入快进 / Static duration before fast-forward
+  max_step_seconds: 1.0        # 快进最大步长(秒, 按fps换算帧数) / Max fast-forward step
+  compute_width: 240           # 帧差计算降采样宽度 / Downsample width for MAE
+  compute_height: 180          # 帧差计算降采样高度 / Downsample height for MAE
+  # 滚动帧最小采样间隔(秒): 滚动动画帧像素差异大但语义常相同(聊天记录上滑/
+  # 回弹), 视觉去重无法区分, 逐帧送OCR会大量冗余。滚动帧(MAE>=T1)最多每
+  # 间隔采样一帧; 静止帧不受影响。调大更省OCR调用, 调小保召回。
+  # Min sampling interval for scrolling frames (sec): scroll animation frames
+  # differ in pixels but often share semantics; visual dedup cannot tell.
+  # Scroll frames are thinned to <= 1 per interval; static frames unaffected.
+  scroll_min_interval_seconds: 0.12
+  # T1自适应上限倍率: T1 = min(p30(速度窗口), static_floor * 此值)。
+  # 滚动密集视频的速度窗口p30会漂移到滚动MAE区间(如本仓库测试视频T1曾从
+  # 2.0飙到23.2), 滚动帧被误标为"static", 滚动置信度过滤/抽稀全部失效。
+  # 锚定在静止地板附近, 保证"静止/滚动"判定始终有效。
+  # T1 cap ratio: T1 = min(p30(velocity window), static_floor * ratio).
+  # Prevents scroll-heavy videos from inflating T1 into the scroll-MAE range
+  # (observed 2.0 -> 23.2), which mislabels scroll frames as static and
+  # disables the scroll confidence/thinning gates.
+  t1_cap_ratio: 3.0
+  # settle式快照(秒): 运动段(MAE>=T1或pc!=static)开始后抑制OCR送检, 运动结束取
+  # 第一帧静止帧送OCR(内容完整且清晰, 消除滚动半截/乱码帧); 滚动超过此时长仍
+  # 未静止(长滚动段)改为按scroll_min_interval_seconds抽稀送检——只放行携带
+  # 滚动中露出新内容的帧(快速跳变content_change与降速静止帧, 如4405帧1168在
+  # 缺口处捕获的支付说明), 真实滚动位移(scrolling)帧下游禁止新建跟踪行(零收益)
+  # 继续抑制, 冗余由模糊/视觉去重/内容复用兜底。效果优先。0=禁用(逐帧送检)。
+  # Settle-based snapshot (sec): suppress OCR once motion (MAE>=T1 or
+  # pc!=static) starts, submit the first settled frame on settle (complete +
+  # sharp, no more mid-scroll garbage); long scrolls (past this window) switch
+  # to thinned sampling at scroll_min_interval_seconds - release only content-
+  # carrying frames (discrete-jump content_change and decelerating-static; e.g.
+  # 4405 f1168 recovered the payment note at the gap), keep true scroll-
+  # displacement (scrolling) frames suppressed (downstream forbids new tracks -
+  # zero value); blur/visual-dedup/content-reuse bound the redundancy.
+  # 0=disabled (per-frame submission, old behavior).
+  settle_suppress_seconds: 0.4
+  # 帧价值估计(通用送检决策, 替代settle长滚动的状态闸门+按间隔抽稀):
+  # 运动段内每帧评估 价值=新颖度x清晰度, 高价值(弹窗/toast/页面切换/滚动到
+  # 新屏, 内容替换)立即打破抑制送检, 低价值(滚动中间帧位移对齐后无新内容/
+  # 拖影)继续抑制, 不再依赖状态分类硬编码。0=禁用(保留settle状态闸门)。
+  # Frame-value estimation (unified submit decision replacing the settle
+  # long-scroll state gate + interval thinning): inside a motion episode each
+  # frame scores value = novelty x clarity; high value (popup/toast/page-
+  # switch/scroll-to-new-screen: content replacement) immediately breaks
+  # suppression, low value (mid-scroll frames with nothing new after shift
+  # alignment, or smear) stays suppressed - no per-state hardcoding.
+  # 0=disabled (keep the settle state gate).
+  frame_value_enabled: true
+  # 价值高阈值: 超过即立即打破抑制送检(弹窗/toast/切换/新屏) / Submit
+  # threshold: above this the frame immediately breaks suppression.
+  value_high_threshold: 0.5
+  # 条带数(新颖度粒度) / Novelty strip count
+  value_strip_count: 8
+  # 位移clamp兜底值(px, 降采样灰度上): est_shift累积位移的实际clamp为
+  # max(此值, 屏高h)。快速滚动帧间位移可达30px+, 需保证滚动整屏也在搜索
+  # 范围内, 否则位移被截断会永久触发短路误判全屏全新。
+  # Fallback shift cap (px): actual clamp = max(this, screen height h).
+  # Fast-scroll per-frame shifts reach 30px+, so the cap must cover a full
+  # screen scroll or the truncated shift permanently short-circuits.
+  value_max_shift: 60
+  # 引导搜索半宽(px): 只需覆盖PC dy积分残差(快速滚动帧间位移>16px不再失效)
+  # Guided search half-width (px): only needs to cover the PC-dy integration residual
+  value_shift_tol: 8
+  # 内容替换证据: pc_peak低于此值视为强替换(弹窗/toast/切换), 新颖度向1收敛
+  # Content-replacement evidence: pc_peak below this = strong replacement signal
+  value_peak_replace: 0.5
+  # 条带差异阈值: 对齐后单条带MAE超过此值判"新条带"(灰度0-255)
+  # Strip-diff threshold: aligned strip MAE above this = new strip
+  value_strip_mae_threshold: 6.0
+  # 清晰度下限(GDE): 低于此值判拖影, 帧价值归零 / GDE clarity floor
+  value_gde_min: 2.6
+  # 兜底间隔(秒): 运动段内距上次送检的最短时间(纯防抖下限, 不主导节奏)。
+  # 滚动送检节奏由位移门槛(value_fallback_min_novelty)+文本重叠反馈
+  # (value_fallback_overlap_high)驱动, 此间隔只防同一内容区域连续帧抖动。
+  # 实测20260820视频 f122~f160: 位移门槛0.6使 f122(0.15屏)/f137(0.34)/
+  # f144(0.55)全被拦, f151(0.67屏)才触发兜底送检——滚动中送检从"每0.2屏
+  # 一帧"变为"每0.6屏一帧", 中间帧文本重叠率>0.9, 纯冗余。无召回损失:
+  # 滚动帧allow_new=False只投票不建新行, 真正内容由settle静止帧
+  # (allow_new=True)兜底召回; 弹窗/toast/切换(content_change)走value_break
+  # 不经过此间隔立即送检。0=禁用纯价值驱动
+  # Fallback interval (sec): minimum elapsed time between mid-motion submits
+  # (debounce floor only - it does NOT set the rhythm). The rhythm is set by
+  # the shift gate (value_fallback_min_novelty) plus text-overlap feedback
+  # (value_fallback_overlap_high); this floor only prevents the same content
+  # area from re-submitting every frame. Measured 20260820 f122~f160: a 0.6
+  # shift gate blocks f122 (0.15 screen) / f137 (0.34) / f144 (0.55) and only
+  # f151 (0.67 screen) triggers the fallback - mid-scroll cadence drops from
+  # one frame / 0.2 screen to one frame / 0.6 screen; the skipped frames have
+  # >0.9 text overlap (pure redundancy). No recall loss: scroll frames are
+  # vote-only (allow_new=False); real content is recalled by the settle static
+  # frame (allow_new=True); popups/toasts/switches (content_change) take the
+  # value_break path which bypasses this interval and submits immediately.
+  # 0=value-driven only.
+  value_fallback_interval: 0.12
+  # 兜底送检的基线位移门槛: 滚动帧 novelty=|est_shift|/h(累积位移/屏高),
+  # 0.75≈滚入3/4屏的内容才送检。位移是"滚入内容比例"的几何代理——0.15门槛
+  # 每滚入1/6屏就送一帧(实测f122~f160连续5帧, 相邻帧文本重叠率>0.9, 纯
+  # 冗余, 人眼直接跳到f160)。0.75使滚动中每滚入约3/4屏才送检(f160处
+  # 触发, 与"滚入约一屏才构成一张新图"的用户观感一致); 慢滚动(协议条款
+  # 逐条露出)由滚动结束的settle静止帧完整召回, 中间内容由每0.75屏兜底帧
+  # 采样, 不漏条款。配合文本反馈: 送检后若文本重叠率高(滚入空白/重复),
+  # 门槛翻倍至value_fallback_novelty_max, 滚动段更稀疏。
+  # Fallback submit baseline shift gate: for scroll frames novelty=
+  # |est_shift|/h (accumulated shift / screen height); 0.75 = submit only
+  # after ~3/4 of a screen scrolled in. Shift is the geometric proxy for
+  # "fraction of new content" - a 0.15 gate submits every 1/6 screen
+  # (measured f122~f160: 5 consecutive frames with >0.9 text overlap, pure
+  # redundancy; a human skips straight to f160). At 0.75 the cadence becomes
+  # one submit per ~3/4 of a screen (fires at f160), matching the intuition
+  # that ~a screen of scroll = a new picture; slow scrolls (contract clauses)
+  # are fully recalled by the settle static frame at scroll end, with
+  # mid-scroll sampling every 0.75 screen. With text feedback: a high text
+  # overlap after submit (blank/duplicate scrolled-in area) doubles the gate
+  # up to value_fallback_novelty_max, thinning the scroll episode further.
+  value_fallback_min_novelty: 0.75
+  # 文本重叠反馈(滚动帧送检后): 与上一送检帧的OCR行重叠率>=此值判"冗余滚动"
+  # (滚入区空白/重复), 位移门槛翻倍——真正的"画面文本内容"驱动, 替代纯
+  # 时间/位移节奏; 重叠率低=滚入了新文本行, 门槛重置回基线。0=禁用反馈。
+  # Text-overlap feedback (after a scroll-frame submit): overlap ratio of OCR
+  # rows vs the previous submitted frame >= this = "redundant scroll"
+  # (blank/duplicate scrolled-in area) -> double the shift gate. This is the
+  # real content-driven regulator replacing a pure clock/shift rhythm; a low
+  # overlap = new text rows scrolled in -> reset the gate to baseline.
+  # 0=feedback disabled.
+  value_fallback_overlap_high: 0.6
+  # 位移门槛上限: 反馈翻倍封顶, 防长滚动中完全抑制(协议条款类仍每上限屏
+  # 采样一次)。 / Shift-gate cap: caps the feedback doubling so long scrolls
+  # never fully suppress (contract clauses still sampled every cap screens).
+  value_fallback_novelty_max: 1.0
+  # 滚动帧的高价值送检门槛(替代value_high_threshold=0.5): 滚动是位移累积型,
+  # 0.5屏在用户观感上仍属"大量重复"(f144滚入0.51屏被判break, 人眼仍认为
+  # 与f122重复); 0.75屏(f160处)才构成一张新图。内容替换(弹窗/toast/切换,
+  # pc_state=content_change或replace_evidence高)仍走value_high_threshold=0.5
+  # 立即送检, 不经过此门槛。
+  # Scroll-frame high-value gate (replaces value_high_threshold=0.5 for
+  # scrolling): scroll novelty accumulates as shift, and 0.5 screen still
+  # reads as "mostly duplicate" to a human (f144 fired break at 0.51 screen
+  # yet looks redundant next to f122); 0.75 screen (f160) is a new picture.
+  # Content replacement (popup/toast/switch: content_change or high
+  # replace_evidence) still takes value_high_threshold=0.5 immediately and
+  # bypasses this gate.
+  value_scroll_break_novelty: 0.75
+  # settle帧门控(秒): 滚动结束的settle静止帧距最后送检帧<此间隔时跳过OCR。
+  # 滚动减速停止阶段画面与最后送检帧大量重复——实测20260820视频
+  # f0156(4.15s, 滚动break送检) → f0174(4.49s, settle静止帧) 相距0.34s,
+  # 中间仅滚入约0.2屏, 文本重叠率>0.9, settle帧纯冗余; 而长滚动整段被
+  # 抑制时(如f0185→f0255相距1.32s滚入0.69屏)settle帧是唯一兜底, 必须送。
+  # 因此以"距最后送检的时长"区分这两种情况, 而非固定开关。0=禁用。
+  # Settle-frame gate (sec): skip the settled still frame when the last OCR
+  # submit is < this far away. Scroll decelerating to a stop overlaps the
+  # last submitted frame heavily - measured f0156 (4.15s, scroll break) →
+  # f0174 (4.49s, settled) are 0.34s apart with only ~0.2 screen scrolled
+  # in and >0.9 text overlap (pure redundancy); but a long fully-suppressed
+  # scroll (f0185→f0255: 1.32s apart, 0.69 screen) MUST still submit the
+  # settle frame as the only recall. The time-to-last-submit separates the
+  # two cases instead of a fixed on/off switch. 0=disabled.
+  settle_skip_interval: 0.5
+  # 滚动长时兜底(秒): 滚动状态连续无送检超过此间隔时, 强制送检当前滚动帧。
+  # 慢滚动位移长期不足位移门槛(实测f0185→f0255段1.3s仅滚入0.69屏<
+  # value_fallback_min_novelty=0.75)会导致整段零送检, 中间新消息/toast
+  # 只能靠f0255静止帧部分覆盖, 漏内容; 兜底帧照常走文本重叠反馈(冗余滚动
+  # 提高门槛, 新文本重置), 不破坏内容驱动节奏。0=禁用。
+  # Scroll guard (sec): force-submit the current scroll frame when scrolling
+  # has continued this long without any OCR submit. Slow scrolls never reach
+  # the shift gate (measured f0185→f0255: only 0.69 screen in 1.3s <
+  # value_fallback_min_novelty=0.75) leaving a blank segment where mid-scroll
+  # messages/toasts leak. The guard frame still feeds the text-overlap
+  # feedback (redundant scroll raises the gate, fresh text resets it).
+  # 0=disabled.
+  scroll_guard_interval: 0.7
+  # 滚动兜底的内容门槛: 滚动长时兜底只在当前帧确有新内容(novelty>=此值)时
+  # 才强制送检, 防止纯时间兜底抢先于自然break。实测f0096→f0170快速滚动段:
+  # f0132(距上次送检0.72s, 新颖度仅0.22, 位移0.16屏)按纯时间兜底会推进参考帧
+  # 并清零累计位移, 使随后f0156(距f0096累计0.76屏)达不到0.75 break门槛被抑制;
+  # f0137(新颖度0.31, 位移0.31屏)也已越过0.7s但低于0.35门槛, 同样不兜底,
+  # 由f0156自然break(0.76屏=一张"新图")接住; 而f0185→f0255慢滚动段f0223
+  # 新颖度0.41(0.29屏)>=0.35仍正常兜底。即: 内容在向"一张新图"累积时交给
+  # break门槛处理, 兜底只接住"缓慢渗出"的内容。
+  # Scroll-guard content floor: force-submit only when the current frame has
+  # real new content (novelty >= this). A pure time guard pre-empts the natural
+  # break: measured f0096→f0170 fast scroll - f0132 (0.72s since last submit,
+  # novelty 0.22, 0.16 screen) would advance the reference and zero the
+  # accumulated shift, so f0156 (0.76 screen past f0096) drops below the 0.75
+  # break gate; f0137 (novelty 0.31, 0.31 screen) is also past 0.7s but below
+  # the 0.35 floor, so the natural break at f0156 (0.76 screen = a fresh
+  # picture) keeps it; while the slow f0185→f0255 segment still guards at
+  # f0223 (novelty 0.41, 0.29 screen). I.e. content accumulating toward a
+  # picture is left to the break gate; the guard only catches slowly-trickling
+  # content. 0=time-only guard.
+  scroll_guard_min_novelty: 0.35
+  # 滚动兜底的速度门槛(px/帧): 兜底只接住慢滚动(帧间位移小=缓慢渗出), 快速
+  # 滚动的帧一律不兜底——其内容在向"一张新图"累积, 应由break位移门槛收尾,
+  # 若时间兜底介入会推进参考帧清零est_shift, 抢先抑制自然break。实测f0096→
+  # f0170快速滚动段f137(dy=4)/f139(dy=6)不兜底, f0156保持0.76屏自然break;
+  # f0185→f0255慢滚动段f223(dy=2)/f293(dy=2)仍正常兜底。
+  # Scroll-guard speed floor (px/frame): guard only catches slow scrolls (small
+  # inter-frame displacement = slow trickle); fast-scroll frames never guard —
+  # their content is accumulating toward a fresh picture owned by the break
+  # gate, and a time guard advancing the reference would zero est_shift and
+  # suppress the imminent natural break. Measured f0096→f0170 fast scroll:
+  # f137 (dy=4)/f139 (dy=6) do not guard and f0156 keeps its 0.76-screen
+  # break; the f0185→f0255 slow scroll still guards at f223 (dy=2)/f293 (dy=2).
+  scroll_guard_max_dy: 2.0
+  # 相位相关判态(算法级, 替代MAE分位数猜状态): 滚动是刚体垂直平移, 相位相关
+  # 直接估计位移(dy)与内容一致性(peak), 物理意义明确。peak高+位移小=静止,
+  # peak高+位移大=滚动, peak低=内容替换。settle运动段/滚动抽稀/滚动残影过滤
+  # 改用此状态, 不再靠历史速度分布猜阈值。0=禁用(回退MAE>=T1旧逻辑)。
+  # Phase-correlation state (algorithmic, replaces MAE percentile guessing):
+  # scroll is rigid vertical translation; phase correlation estimates
+  # displacement (dy) and content coherence (peak) directly. High peak + small
+  # dy = static, high peak + large dy = scrolling, low peak = content change.
+  # Used by settle-motion / scroll-thinning / scroll-garbage gates.
+  # 0=disabled (falls back to MAE>=T1).
+  pc_enabled: true
+  peak_motion: 0.3          # 相关峰低于此值视为内容替换 / Peak below => content change
+  dy_scroll_px: 1.0         # 垂直位移(px)>=此值视为滚动 / |dy| above => scrolling
+
+roi:
+  # ROI裁剪参数 / ROI cropping parameters
+  # ROI = Region of Interest (感兴趣区域): 剔除状态栏/导航栏后真正有内容的屏幕区域
+  # ROI = Region of Interest: the screen region with real content (status/nav bars excluded)
+  # margin是首帧基准, 预热结束后由自适应检测修正 / Margins are the first-frame
+  # baseline; corrected by the adaptive detection at warm-up end.
+  margin_top: 60                    # 状态栏高度(像素) / Status bar height (px)
+  margin_bottom: 120                # 导航栏高度(像素) / Navigation bar height (px)
+  margin_left: 0                    # 左边距 / Left margin
+  margin_right: 0                   # 右边距 / Right margin
+  recheck_interval: 5.0             # ROI边界校验间隔(秒) / ROI recheck interval (sec)
+  # 自适应内容区检测(预热期多帧时序活动率) / Adaptive content-region detection
+  # 内容区 = 持续变化的行带: 预热期逐帧累计行级活动率, 预热结束取最长连续
+  # 高活动带作为内容区, 顶栏/底栏/输入框"近似静止"(时钟跳动/图标出现属低频
+  # 事件, 活动率极低)自动排除。数据不足/结果不可信回退到margin。
+  # Content = the persistently-changing row band: per-row activity is
+  # accumulated during warm-up and the longest contiguous high-activity band
+  # becomes the content region; chrome (clock ticks/icon toggles = low-
+  # frequency events with tiny activity ratio) is excluded automatically.
+  adaptive: true                    # 启用自适应检测(0=纯margin裁剪) / Enable adaptive ROI
+  compute_width: 160                # 活动率计算的降采样宽度 / Downsample width for activity
+  noise_floor: 2.0                  # 行/全局像素差低于此值视为静止(压缩噪声) / diff below = static
+  activity_ratio_min: 0.05          # 行活动率>=此值判内容行 / Row activity ratio -> content
+  min_content_ratio: 0.3            # 内容带高占屏比下限: 低于则回退margin / Min content band ratio
+  pad_rows: 8                       # 内容带上下外扩(px), 防切半行文本 / Boundary padding
+  # 聊天/非聊天界面分离 / Chat vs non-chat scene separation
+  # 帧级判定当前ROI是否聊天界面: 非聊天帧(点开回单/截图后的全屏查看器、银行页、
+  # 设置页、小程序页等)的OCR行整帧丢弃, 从入口挡住非聊天内容污染正文。
+  # 判据: 聊天墙纸占比(中性浅色像素占比) >= chat_wall_ratio → 聊天界面; 否则
+  # 非聊天(整屏近白文档/回单/深色页面)。跟踪侧多帧投票, 单帧误判不丢内容。
+  # Frame-level chat-scene gate: non-chat frames' OCR lines are dropped wholesale;
+  # judged by the wallpaper ratio (neutral light pixels) >= chat_wall_ratio = chat;
+  # otherwise non-chat (near-white document/receipt/dark page). Multi-frame voting
+  # makes single-frame misjudgement harmless. 0=disabled.
+  chat_scene_filter: true
+  chat_wall_ratio: 0.35             # 墙纸占比阈值 / wallpaper-ratio threshold
+
+blur:
+  # 双证据模糊检测: 拉普拉斯(弱证据) AND 梯度方向熵(强证据) 才判模糊
+  # Dual-cue blur: Laplacian-low AND GDE-low together judge blurry
+  window_size: 10                   # 滑动窗口大小(帧) / Sliding window size (frames)
+  blur_ratio: 0.2                   # 低于基线的比例判定模糊 / Ratio below baseline to judge blurry
+  min_absolute_score: 6.0           # 拉普拉斯最低绝对阈值(兜底极端帧) / Min absolute Laplacian threshold
+  compute_width: 480                # 特征计算降采样宽度 / Downsample width for features
+  # GDE(梯度方向熵): 与文本密度解耦的方向性拖影证据, 绝对下限无需校准
+  # GDE: density-agnostic directional-smear cue, absolute floor, no calibration
+  gde_bins: 36                      # 方向直方图bin数 / Orientation histogram bins
+  gde_floor: 2.6                    # GDE低于此值判拖影(清晰帧实测3.25+, 拖影<2.6, 空白=0)
+                                    # GDE below this is smear (clear 3.25+, smear <2.6, blank=0)
+  gde_weak_ratio: 0.1               # 弱梯度阈值=梯度幅值p95×此比例 / Weak gradient = mag-p95 × ratio
+  # 启发式破锁 / Heuristic deadlock unlocking
+  unlock_consecutive: 5             # 连续全滤达此帧数→重建基线并强制放行 / Consecutive all-blurry to force-pass
+  stale_seconds: 8.0                # 窗口过期重置时长(秒) / Window staleness reset (sec)
+  ewma_alpha: 0.2                   # EWMA基线学习率(破锁重置用) / EWMA learning rate (reset seed)
+
+visual_dedup:
+  # 视觉去重参数 - 行条带哈希 + 行差分剖面 + 三档置信度
+  # Visual dedup - Row-strip hashing + Row diff profile + Three-tier confidence
+  strip_count: 8                    # 水平分条数 / Number of horizontal strips
+  dhash_size: 8                     # 每条dHash位数(8->64bit) / dHash size per strip
+  strip_distance_threshold: 5       # 单条dHash汉明距离阈值 / Per-strip Hamming distance threshold
+  changed_strip_ratio: 0.5          # 变化条数占比阈值 / Changed strip ratio threshold
+  diff_duplicate_threshold: 300     # 行差分总和: 重复阈值 / Row diff sum: duplicate threshold
+  diff_new_content_threshold: 3000  # 行差分总和: 新内容阈值 / Row diff sum: new content threshold
+  dedup_send_min_mae: 1.0           # 像素级强去重: 与上一张送OCR图MAE低于此值则跳过OCR
+                                    # Pixel-level gate: skip OCR if MAE vs last OCR frame below this
+  compute_width: 160                # 计算降采样宽度 / Downsample width for dedup
+  # 内容指纹OCR复用: 帧内容(160宽灰度16x16 dHash)与已OCR帧汉明距离<=此值时,
+  # 直接重放缓存OCR结果, 不再调用OCR。解决录屏压缩噪声积累使MAE/行差分误判新内容
+  # 的问题(静止帧内容相同但每帧像素漂移~1 MAE)。0=禁用。
+  # Content-fingerprint OCR reuse: if this frame's 16x16 dHash (on the 160-wide
+  # dedup gray) is within this Hamming distance of an already-OCR'd frame, replay
+  # its cached lines instead of calling OCR. Covers the case where per-frame
+  # compression noise (~1 MAE/frame) accumulates and fools MAE/row-diff into
+  # judging identical static content as "new". 0=disabled.
+  content_reuse_max_hd: 12          # 16x16 dHash最大汉明距离(0-256) / max Hamming dist
+  # 方案A: 灰色地带边界倍率 / Plan A: gray zone boundary multipliers
+  dup_tight_ratio: 0.5              # 高置信度重复边界=dup_thresh*此值 / High-conf dup boundary
+  new_loose_ratio: 0.6              # 高置信度新内容边界=new_thresh*此值 / High-conf new boundary
+  # 方案B: 在线阈值校准 / Plan B: online threshold calibration
+  calibration_enabled: true         # 是否启用在线校准 / Enable online calibration
+  calibration_rate: 0.1             # 校准学习率 / Calibration learning rate
+  calibration_min_dup: 50.0         # dup阈值下限 / Min dup threshold
+  calibration_max_new: 10000.0      # new阈值上限 / Max new threshold
+  # 方案C: 行指纹序列对齐(RFSA)灰色地带精筛。滚动是刚体垂直平移(内容不变仅
+  # 位移), 旧条带dHash位置绑定会误判新内容; RFSA把帧编码为行指纹序列并用
+  # 带gap罚分的全局对齐, 位移天然免疫。回弹/滚动位移判dup跳过OCR, 有新行送OCR。
+  # Plan C: Row-fingerprint sequence alignment (RFSA) for gray-zone fine
+  # filter. Scroll is rigid vertical translation (same content, shifted);
+  # legacy position-bound strip dHash misjudges it as new. RFSA encodes a
+  # frame as a row-fingerprint sequence with gap-penalized global alignment;
+  # displacement is inherently immune. Bounce/scroll -> dup (skip OCR),
+  # new rows -> send to OCR for recall.
+  rf_enabled: true                  # 启用RFSA(0=关闭, 用旧条带dHash) / Enable RFSA
+  rf_phase_enabled: true            # 相位归一化: 条带网格平移到文本行对齐, 使同一行文本
+                                    # 在任意滚动位移下指纹一致 → 滚动退化为整数条带位移,
+                                    # DP 干净匹配恢复去重(框架级, 真实滚动失去去重能力的根因)
+                                    # Phase normalization: align strip grid to text rows so dHash
+                                    # is shift-invariant; scroll = integer strip offset, dedup restored.
+  rf_strip_height: 16               # 行条带高度(px, 降采样灰度上, 接近文本行高)
+                                    # Strip height (px, on downsampled gray)
+  rf_dhash_size: 8                  # 每条带dHash大小(8->64bit) / dHash size per strip
+  rf_gap_penalty: -0.3              # 对齐gap罚分 / Alignment gap penalty
+  rf_match_floor: 0.85              # DP对角匹配最低相似度(0.85≈hd<=9): 同内容
+                                    # (含滚动/条带噪声)通过, 完全不同内容(实测
+                                    # hd>=16)被拒, 不做无效匹配。过低会把不同
+                                    # 内容强行匹配成伪对齐。
+                                    # Min DP diagonal similarity (0.85 ~ hd<=9):
+                                    # same-content rows pass, fully-different rows
+                                    # (hd>=16) rejected - no bogus alignments.
+  rf_dup_ratio: 0.8                 # 对齐率>=此值判重复 / Aligned ratio -> dup
+  rf_new_ratio: 0.4                 # 对齐率<=此值判新内容 / Aligned ratio -> new
+  rf_noise_floor: 14                # 实质新行绝对阈值(64bit汉明距离): 同内容hd<=6,
+                                    # 完全不同文本hd>=16。必须是绝对值而非匹配对中位数
+                                    # 相对地板(内容不同时中位数抬高→恒判dup)。
+                                    # Absolute new-row floor (64-bit Hamming): same-content
+                                    # hd<=6, fully different hd>=16. MUST be absolute, not a
+                                    # median-relative floor (median rises -> always dup).
+  rf_history_len: 3                 # 多关键帧历史数: 滚动回看重现的旧行匹配更早关键帧→dup;
+                                    # 单关键帧(1)无法识别部分内容重现, 重现行会误判新内容。
+                                    # History keyframes: revisited rows match an older
+                                    # keyframe -> dup; single keyframe (1) misses revisits.
+  rf_rigid_roll_ratio: 0.7          # 滚动一致性门控阈值: 匹配对位移主占比≥此值视为刚性
+                                    # 滚动(整屏刚体平移), 此时"位移一致但dHash超阈"的行被视为
+                                    # 滚动失真而非新内容, 避免整屏滚动被误判为批次新内容反复送OCR。
+                                    # 位移分散(真翻页/真替换)时门控失效, 保留召回。
+                                    # Rolling-consistency gate ratio: when the dominant-shift
+                                    # proportion of matched pairs reaches this, treat
+                                    # shift-consistent over-threshold rows as rolling smear
+                                    # rather than new content.
+  rf_rigid_over_ratio: 0.5          # 滚动一致性门控第二判据: 失真行占比上限(滚动=刚体
+                                    # 平移内容不变, 仅少数条带截断行失真; 整屏替换时几乎
+                                    # 所有行失真)。位移主占比高 且 失真行占少数 才判滚动。
+                                    # Upper bound of over-threshold rows to treat as rolling
+                                    # smear; guards against mistaking full replacement for
+                                    # a scroll (would drop new content).
+  # 行指纹累积库(滚动记忆, 算法框架级去重): 持久记录"历史上见过并OCR过"的内容行
+  # 指纹, 新颖度对"全片记忆"判定而非仅对最近N帧窗口。滚动把内容滚出窗口(往返/
+  # 回看)时, 新窗口无法匹配会把这些旧内容重现误判为全新而反复OCR; 累积库让
+  # 重现行能被识别为回看而不再送OCR。库只在 pipeline 接受内容帧(update_keyframe)
+  # 时提交, 滚动失真/中间帧不入库。0=关闭(退化为仅窗口内去重)。
+  # Rolling-memory library (framework-level dedup): persistently remembers every
+  # seen content row fingerprint, making novelty a whole-video criterion rather
+  # than a recent-window one. Content scrolled out of the window (round-trips/
+  # revisits) becomes recognizable as a revisit instead of being re-OCR'd as new.
+  # Committed only when the pipeline accepts a content frame; scroll smear never
+  # pollutes it. 0=disabled (window-only dedup).
+  rf_lib_enabled: true              # 启用累积库 / enable rolling-memory library
+  rf_lib_max: 2000                  # 库容量上限(行指纹数, 达上限停止并入, 保召回)
+                                    # library cap (rows; stop adding when full, keep recall)
+  rf_lib_match_hd: 6                # "已见"近邻判定半径(64bit汉明距离): 库中指纹距
+                                    # 此行<=此值视为同一内容(容忍同文本微量扰动/条带错位)
+                                    # Refined "seen" radius: a library fingerprint within
+                                    # this Hamming distance counts as the same row (absorbs
+                                    # tiny noise / strip-boundary shifts).
+  rf_degenerate_ink: 0.01          # 退化条带墨水占比下限(暗像素占条带比例): 占比低于
+                                    # 此值的条带几乎全是背景, dHash 由压缩噪声决定, 模糊近邻
+                                    # 会与库中任意背景行假碰撞, 使真正的**短消息**(如 3 字
+                                    # "辛苦了", 实测 ink=0.004)被当成"回看"剔除而漏检。这类
+                                    # 条带只认精确命中(hd==0), 不做模糊近邻。
+                                    # Degenerate-strip ink floor: strips below this ratio are
+                                    # near-pure background; their dHash is noise-driven and
+                                    # fuzzily collides with any background row, dropping genuine
+                                    # SHORT messages as "revisits". Such strips match exactly only.
+
+ocr:
+  # OCR配置 / OCR configuration
+  # 模式: "api"(AI Studio异步任务) / "local_http"(本地HTTP服务) / "local"(进程内) / "mock"
+  # local_http 契约(7424): POST /api/v1/ocr/batch
+  #   {"files":[{"src":"<本机绝对路径>"}], "use_angle_cls": false}
+  #   → {"code":"0","results":[{"code":"0","result":[{"P1":"x,y",...,"text":"...","score":0.9}]}]}
+  mode: "local_http"
+  api_endpoint: "http://127.0.0.1:7424/api/v1/ocr/batch"
+  api_key: "local"                  # 本地服务可填任意值(非空即可) / any non-empty for local
+  use_angle_cls: false              # 传给OCR服务的方向分类开关 / pass-through flag
+  model: "PP-OCRv6"                 # 本地服务忽略此字段 / ignored by local server
+  poll_interval: 5                  # 任务轮询间隔(秒) / Job polling interval (sec)
+  # 并发提交路数: 过高会被AI Studio限流(429)。实际在途job数受pipeline令牌保护,
+  # 上限=min(concurrent, 4)。提交/轮询遇429自动指数退避重试(最多3次)。
+  # Concurrent jobs: too high triggers 429 rate limiting from AI Studio. Actual
+  # in-flight jobs are capped by a pipeline token at min(concurrent, 4); 429/5xx
+  # errors auto-retry with exponential backoff (up to 3 times).
+  concurrent: 4                     # 并行OCR提交路数(API模式, 在途job数) / Concurrent OCR jobs (API mode)
+  batch_size: 8                     # local_http: 每请求合并帧数 / frames per batch request
+  # 是否允许mock模式写入断点续传缓存(仅测试用, 默认false)。
+  # mock模式产生合成行(mock_line_xxx), 若写入真实缓存会污染后续重放/断点续传,
+  # 导致输出退化为垃圾文本。真实OCR(api/local)不受影响, 始终落盘。
+  # Whether mock mode may persist the checkpoint cache (test-only, default false).
+  # Mock produces synthetic lines; persisting them pollutes real replays.
+  # Real OCR (api/local) always persists regardless.
+  cache_persist_mock: false
+  lang: "ch"                        # 语言(本地模式使用) / Language (local mode only)
+  timeout: 30                       # API超时(秒) / API timeout (sec)
+  # 滚动残影过滤: 滚动帧(帧间MAE>=静止阈值)OCR结果置信度更低, 低于此阈值的行丢弃,
+  # 并额外过滤日文假名/短中文碎片。静止帧用 min_confidence 保召回。
+  # Scroll-garbage filtering: on scroll frames, OCR lines below this confidence
+  # are dropped (plus kana/short-Chinese-fragment rules); static frames use
+  # min_confidence.
+  scroll_confidence_threshold: 0.65  # 滚动帧低置信度过滤阈值 / Scroll-frame confidence threshold
+  # OCR行级最低置信度(所有帧生效): 真实聊天正文的PP-OCR置信度普遍>=0.95, 而气泡
+  # 波形图标/滚动半截行的误识置信度明显更低(实测0.56~0.81), 低于此阈值的行直接
+  # 丢弃, 避免噪声行被当消息输出或与相邻正文粘行。
+  # Per-line OCR confidence floor (all frames): real chat text scores >=0.95 while
+  # waveform icons / half-scrolled lines score far lower (measured 0.56~0.81).
+  min_confidence: 0.85
+
+bubble_detector:
+  # 气泡框检测(可插拔): 把OCR文本行绑定到气泡框, 为收发方向提供直接证据。
+  # 仅当原有像素/几何判定给不出方向时才参考检测结果, 因此默认开启也不会覆盖
+  # 已有可靠证据。后续接 YOLO/SAM 时实现 detect() 并在此切换 mode。
+  # Bubble detection (pluggable): binds OCR lines to bubble boxes as side
+  # evidence. Only consulted when existing pixel/geometry logic returns nothing.
+  enabled: true
+  mode: "yolo"                      # classic | yolo | off
+  min_area_ratio: 0.004             # 气泡最小面积占ROI比例 / min bubble area ratio
+  max_width_ratio: 0.92             # 超过此宽度视为整宽卡片, 不参与收发判定
+  # mode=yolo 时调 AiServer 气泡模型(LeftBubble/RightBubble)
+  yolo_endpoint: "http://127.0.0.1:7424/api/v1/yolo/bubble"
+  yolo_conf: 0.25
+  yolo_iou: 0.5
+  yolo_timeout: 30
+  # YOLO零框/服务不可用时回退classic(文档2.5: 长截图纯文本气泡召回有限)
+  yolo_fallback_classic: true
+  # 服务失败后的熔断秒数: 期间直接走classic, 避免每帧等待连接失败
+  yolo_cooldown: 60
+  # 页面元素模型(APK/银行卡/转账/红包/URL): 用于页面高光与非聊天页判定。
+  # 银行卡/转账 + 整帧无气泡 → 判为独立金融页面, 丢弃该帧正文; 红包/链接/APK
+  # 常作为聊天消息卡片出现, 只记高光事件、不丢正文。
+  element_enabled: true
+  element_endpoint: "http://127.0.0.1:7424/api/v1/yolo/element"
+  element_conf: 0.25
+  element_iou: 0.5
+  element_timeout: 30
+  element_cooldown: 60
+  # 任务式批量检测(AiServer /api/v1/yolo/{bubble|element}/jobs): 长视频抽帧
+  # 上百张时一次提交一批、后台轮询取结果, 减少逐帧 HTTP 往返并避免单请求超时;
+  # 消费端拿不到结果(未就绪/任务失败)时自动回退单帧同步检测, 兜底语义不变。
+  # Job-based batch detection: submit one batch, poll results; fall back to
+  # per-frame sync detection when a frame's result is not ready.
+  job_enabled: true
+  job_batch_size: 8                 # 每批帧数 / frames per job
+  job_wait_s: 0.5                   # 攒批最长等待(秒) / max wait to fill batch
+  job_poll_interval_s: 0.2          # 任务轮询间隔(秒) / job poll interval
+  job_timeout_s: 120                # 单个任务总超时(秒) / job timeout
+  job_consumer_wait_s: 15           # 消费端等单帧结果上限(秒), 超时回退同步
+  # 平台系统提示/防诈骗提醒关键词: 命中整行丢弃, 不进入聊天正文
+  # 留空则使用内置默认表; 可按实际App文案增删
+  system_keywords:
+    - "防诈骗"
+    - "亲密度达到"
+    - "提高亲密度"
+    - "加外部联系方式"
+    - "贸然加联系方式"
+    - "在平台聊天"
+    - "安全有保障"
+    - "系统提示"
+    - "温馨提示"
+    - "平台提醒"
+    - "安全提示"
+    - "风险提示"
+
+text_tracker:
+  # 文本行跟踪参数 / Text line tracking parameters
+  iou_threshold: 0.4                # bbox IoU匹配阈值 / bbox IoU matching threshold
+  text_sim_threshold: 0.80          # 文本相似度匹配阈值 / Text similarity threshold
+  line_expire_seconds: 3.0          # 行过期时间(秒) / Line expiration time (sec)
+  voting_window: 5                  # 多帧投票窗口 / Multi-frame voting window
+  center_distance_ratio: 0.15       # 中心距离/ROI高度比阈值(时间戳行雪球吸收修复: 0.3×ROI高≈522px过宽, 收窄到0.15)
+  iou_strong_threshold: 0.6         # bbox 几乎重合(同一框)判定 / "same box" IoU threshold
+  text_sim_strong_threshold: 0.50   # 同一框内的放宽文本相似度阈值(兜 OCR 噪声, 防止同行被逐帧拆散) / relaxed text similarity inside a same box
+  dormant_rematch_frames: 10        # 休眠超过该帧数的跟踪行, 需 IoU≥iou_strong 才可吸收新观测, 防止"模板文本+滚动位移"造成的跨行身份顶替 / dormant rows need strong spatial evidence
+  template_digit_guard_sim: 0.90    # 休眠/宽限行的数字锚点守卫: 观测与本行外观库全部文本都"骨架相似度≥该值但数字锚点不同"(如 订单SN0010 vs 订单SN0014)时判为另一条消息, 拒绝吸收 —— 消息高度统一时滚动整一条会让下一条 IoU≈1 地落进原框, 仅靠强空间证据挡不住; 置 0 关闭 / digit-anchor guard for dormant & grace rows (0 disables)
+  reattach_grace_seconds: 3.0       # 过期行重挂宽限(秒): 过期后该窗口内仍可匹配并复活, 消除"短暂失配→过期→重建新行"的ID切换 / re-attach grace after expiration
+  adjacent_gap_ratio: 1.0           # 相邻跟踪行排他: 同列内垂直边距 < 该值×行高 的两行视为"相邻", 一个观测若被相邻行认领, 而存在**更贴近且文本证据更强**的合格相邻行, 则改判给它; 置 0 关闭 / adjacent-row exclusivity: an observation goes to the nearest adjacent row with stronger text evidence (vertical edge gap < ratio × line height)
+
+state_machine:
+  # 时序状态机参数 / Temporal state machine parameters
+  min_text_lines: 3                 # 正常状态最少文本行数 / Min text lines for normal state
+  suspend_confirm_frames: 3         # 连续N帧确认挂起 / Consecutive frames to confirm suspend
+  density_ratio_threshold: 0.3      # 文本密度下降比例阈值 / Text density drop ratio
+  overlap_threshold: 0.25           # 恢复时内容重叠阈值 / Content overlap threshold for resume
+  gap_overlap_threshold: 0.15       # 低于此重叠率标记为gap / Below this overlap, mark as gap
+
+llm:
+  # LLM配置(语义判定+OCR纠错+后处理) / LLM config (semantic dedup + OCR correction + post-processing)
+  enabled: true                    # 是否启用LLM / Enable LLM
+  api_endpoint: "https://api.deepseek.com/v1/chat/completions"   # Deepseek API端点 / Deepseek API endpoint
+  api_key: ""                       # API Key (自行配置 / Configure yourself)
+  model: "deepseek-v4-flash"            # 模型名称 / Model name
+  timeout: 60                       # API超时(秒) / API timeout (sec)
+  thinking: false                   # 思考模式(默认关闭, 省token) / Thinking mode (default off to save tokens)
+  # 语义去重降级阈值(LLM不可用时用纯文本判定)
+  # Semantic dedup fallback thresholds (text-only when LLM unavailable)
+  text_dup_threshold: 0.92          # 文本重叠率>此值判定重复 / Text overlap > this = duplicate
+  text_new_threshold: 0.60          # 文本重叠率<此值判定新内容 / Text overlap < this = new
+  ocr_correction_confidence: 0.5    # 低于此置信度的OCR行触发纠错 / OCR line below this triggers correction
+
+calibration:
+  # 预热/探索阶段: 开始密集采样收集统计量, 分布校准各模块阈值, 再进入稳态
+  # Warm-up/exploration: sample densely, calibrate thresholds from observed
+  # distributions, then settle into steady state with online drift adaptation.
+  enabled: true                      # 是否启用预热阶段 / Enable warm-up phase
+  min_frames: 45                     # 最短预热帧数(统计充分后结束) / Min warm-up frames
+  max_frames: 150                    # 最长预热帧数(兜底, 防视频全静止) / Max warm-up frames (fallback)
+  blur_floor_pct: 5                  # 清晰帧Score的p5 → 模糊绝对下限 / p5 of clear scores → blur floor
+  dedup_dup_pct: 50                  # 静止段diff的p50 → 重复阈值种子 / p50 of static diffs → dup seed
+  dedup_new_pct: 50                  # 变化段diff的p50 → 新内容阈值种子 / p50 of changed diffs → new seed
+
+output:
+  dir: "output"                     # 输出目录 / Output directory
+  save_frames: true                 # 是否保存关键帧(诊断抽帧用) / Save sampled frames (diagnostic)
+  save_log: true                    # 是否保存行为日志 / Save behavior log
+  log_file: "behavior_log.jsonl"    # 行为日志文件名 / Behavior log filename
+
+  # 聊天记录收发标记 / Chat send-receive markers
+  # 依据文本行bbox在屏幕上的水平位置判断气泡归属(无需layout detection):
+  #   靠右 = [发](我方发送), 靠左 = [收](对方发送), 居中 = 不标记
+  # Side classification from bubble x-position (no layout detection needed):
+  #   right = send, left = receive, center = unmarked
+  chat_format:
+    enabled: true             # 是否生成[发]/[收]标记 / Enable send-receive markers
+    roi_width: 0              # 屏幕宽度(0=由流水线按ROI自动传入) / Screen width (0=auto from pipeline)
+    center_margin: 20         # 居中地带(px): 左右边距差小于此值不标记 / Center zone (px)
+    time_fallback: true       # 视频内无时间戳时用播放秒数(+Ns)兜底 / Fallback to playback seconds
+
+
+
