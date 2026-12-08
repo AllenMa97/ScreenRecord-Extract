@@ -38,6 +38,11 @@ class OcrClient:
         self._timeout: int = config.get("timeout", 30)
         # local_http: 服务端按本机路径读图, 需先落盘临时帧
         self._use_angle_cls: bool = bool(config.get("use_angle_cls", False))
+        # 传输通道: mem 走内存接口(JPEG base64, 不落盘), legacy 走临时文件+路径接口
+        self._transport: str = str(config.get("transport", "legacy")).lower()
+        self._mem_endpoint: str = str(config.get("api_endpoint_mem", "") or "")
+        self._use_mem: bool = (self._transport == "mem"
+                               and bool(self._mem_endpoint))
         self._tmp_dir = None
         # 429限流/5xx/网络错误 → 指数退避重试
         self._max_retries: int = 3
@@ -285,6 +290,8 @@ class OcrClient:
             if not ok:
                 return []
             data_bytes = buf.tobytes()
+        if self._use_mem:
+            return self._mem_recognize(frame, frame_id, timestamp, data_bytes)
         if self._tmp_dir is None:
             self._tmp_dir = tempfile.mkdtemp(prefix="screen_ocr_")
         path = os.path.join(self._tmp_dir, f"f{frame_id:06d}.jpg")
@@ -316,6 +323,58 @@ class OcrClient:
                          frame_id=frame_id,
                          extra={"line_count": len(lines)})
         return lines
+
+    def _mem_recognize(self, frame: np.ndarray, frame_id: int,
+                       timestamp: float, data_bytes: bytes) -> List[TextLine]:
+        """内存通道单帧识别: JPEG base64 直传 /api/v1/mem/ocr/batch, 不落盘。
+
+        契约:
+          {"items":[{"id":"f1","filename":"f000001.jpg",
+                     "source":{"type":"base64","encoding":"jpeg","data":"..."}}],
+           "use_angle_cls": false}
+          → {"code":"0","results":[{"id":"f1","code":"0","result":[...]}]}
+        """
+        import requests
+
+        item = self._mem_item(f"f{frame_id}", f"f{frame_id:06d}.jpg", data_bytes)
+        try:
+            resp = requests.post(
+                self._mem_endpoint,
+                json={"items": [item], "use_angle_cls": self._use_angle_cls},
+                timeout=self._timeout)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as e:
+            self._logger.log("ocr_client", "local_http_error",
+                             f"内存OCR调用失败 / mem OCR failed: {e}",
+                             frame_id=frame_id)
+            return []
+
+        results = data.get("results") if isinstance(data, dict) else None
+        if not isinstance(results, list) or not results:
+            return []
+        lines = self._parse_result_item(results[0], frame.shape, frame_id,
+                                        timestamp)
+        self._logger.log("ocr_client", "recognize",
+                         f"内存OCR识别: {len(lines)}行 / {len(lines)} lines",
+                         frame_id=frame_id,
+                         extra={"line_count": len(lines)})
+        return lines
+
+    @staticmethod
+    def _mem_item(mem_id: str, filename: str, data_bytes: bytes) -> dict:
+        """构造内存通道的单张图片 item(JPEG base64)。"""
+        import base64
+
+        return {
+            "id": mem_id,
+            "filename": filename,
+            "source": {
+                "type": "base64",
+                "encoding": "jpeg",
+                "data": base64.b64encode(data_bytes).decode("ascii"),
+            },
+        }
 
     def _parse_http_result(self, data, shape, frame_id: int,
                            timestamp: float) -> List[TextLine]:
@@ -553,6 +612,8 @@ class OcrClient:
         out = {it[1]: [] for it in items}
         if not items:
             return out
+        if self._use_mem:
+            return self._mem_recognize_batch(items)
         if self._tmp_dir is None:
             self._tmp_dir = tempfile.mkdtemp(prefix="screen_ocr_")
 
@@ -629,6 +690,65 @@ class OcrClient:
         self._logger.log("ocr_client", "recognize",
                          f"本地OCR批量: {len(files)}帧/{total}行",
                          extra={"frame_count": len(files),
+                                "line_count": total})
+        return out
+
+    def _mem_recognize_batch(self, items) -> dict:
+        """内存通道批量识别: 多帧 JPEG base64 一次请求, 不落盘。"""
+        import cv2
+        import requests
+
+        out = {it[1]: [] for it in items}
+        mem_items = []
+        meta = {}
+        for item in items:
+            frame, fid, ts = item[0], item[1], item[2]
+            data_bytes = item[3] if len(item) > 3 else None
+            if data_bytes is None:
+                ok, buf = cv2.imencode(
+                    ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+                if not ok:
+                    continue
+                data_bytes = buf.tobytes()
+            key = f"f{fid}"
+            mem_items.append(self._mem_item(key, f"f{fid:06d}.jpg", data_bytes))
+            meta[key] = (fid, ts, frame.shape)
+        if not mem_items:
+            return out
+
+        try:
+            resp = requests.post(
+                self._mem_endpoint,
+                json={"items": mem_items,
+                      "use_angle_cls": self._use_angle_cls},
+                timeout=min(600.0, self._timeout * len(mem_items)))
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as e:
+            self._logger.log("ocr_client", "local_http_error",
+                             f"内存OCR批量调用失败 / mem batch OCR failed: {e}")
+            return out
+
+        results = data.get("results") if isinstance(data, dict) else None
+        if not isinstance(results, list):
+            return out
+
+        total = 0
+        for idx, result in enumerate(results):
+            m = None
+            if isinstance(result, dict):
+                m = meta.get(result.get("id"))
+            if m is None and idx < len(items):
+                m = (items[idx][1], items[idx][2], items[idx][0].shape)
+            if m is None:
+                continue
+            fid, ts, shape = m
+            lines = self._parse_result_item(result, shape, fid, ts)
+            out[fid] = lines
+            total += len(lines)
+        self._logger.log("ocr_client", "recognize",
+                         f"内存OCR批量: {len(mem_items)}帧/{total}行",
+                         extra={"frame_count": len(mem_items),
                                 "line_count": total})
         return out
 

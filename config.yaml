@@ -13,6 +13,10 @@ audio:
   # 7424 服务契约: /api/v1/asr/transcribe → {"code":200,"data":{"text":"..."}}
   mode: "local_http"
   api_endpoint: "http://127.0.0.1:7424/api/v1/asr/transcribe"
+  # 传输通道: mem=音频 base64 直传内存接口(不落盘); legacy=按 wav_path 走旧接口
+  # Transport: mem = base64 in-memory endpoint (no temp file); legacy = old path API
+  transport: "mem"
+  api_endpoint_mem: "http://127.0.0.1:7424/api/v1/mem/asr/transcribe"
   # OpenAI 兼容模式备用(base_url + /audio/transcriptions)
   base_url: "http://127.0.0.1:7424/v1"
   api_key: "local"                    # 本地服务可填任意非空值 / any non-empty value for local
@@ -460,6 +464,10 @@ ocr:
   #   → {"code":"0","results":[{"code":"0","result":[{"P1":"x,y",...,"text":"...","score":0.9}]}]}
   mode: "local_http"
   api_endpoint: "http://127.0.0.1:7424/api/v1/ocr/batch"
+  # 传输通道: mem=JPEG base64 直传内存接口(不落盘); legacy=临时文件+路径接口
+  # Transport: mem = base64 JPEG in-memory endpoint (no temp file); legacy = temp file + path API
+  transport: "mem"
+  api_endpoint_mem: "http://127.0.0.1:7424/api/v1/mem/ocr/batch"
   api_key: "local"                  # 本地服务可填任意值(非空即可) / any non-empty for local
   use_angle_cls: false              # 传给OCR服务的方向分类开关 / pass-through flag
   model: "PP-OCRv6"                 # 本地服务忽略此字段 / ignored by local server
@@ -505,6 +513,9 @@ bubble_detector:
   max_width_ratio: 0.92             # 超过此宽度视为整宽卡片, 不参与收发判定
   # mode=yolo 时调 AiServer 气泡模型(LeftBubble/RightBubble)
   yolo_endpoint: "http://127.0.0.1:7424/api/v1/yolo/bubble"
+  # 传输通道: mem=JPEG base64 直传内存接口(不落盘); legacy=临时文件+路径接口
+  transport: "mem"
+  yolo_endpoint_mem: "http://127.0.0.1:7424/api/v1/mem/yolo/bubble"
   yolo_conf: 0.25
   yolo_iou: 0.5
   yolo_timeout: 30
@@ -517,6 +528,7 @@ bubble_detector:
   # 常作为聊天消息卡片出现, 只记高光事件、不丢正文。
   element_enabled: true
   element_endpoint: "http://127.0.0.1:7424/api/v1/yolo/element"
+  element_endpoint_mem: "http://127.0.0.1:7424/api/v1/mem/yolo/element"
   element_conf: 0.25
   element_iou: 0.5
   element_timeout: 30

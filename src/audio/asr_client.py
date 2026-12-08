@@ -40,7 +40,8 @@ class AsrClient:
                  max_request_bytes: int = 16 * 1024 * 1024,
                  timeout: float = 600.0, max_retries: int = 3,
                  retry_backoff: float = 2.0, mode: str = "openai",
-                 api_endpoint: str = ""):
+                 api_endpoint: str = "", api_endpoint_mem: str = "",
+                 transport: str = "legacy"):
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._model = model
@@ -53,6 +54,36 @@ class AsrClient:
         # "local_http": POST api_endpoint {"wav_path": "本机绝对路径"}
         self._mode = mode
         self._api_endpoint = api_endpoint
+        # 传输通道: mem=wav 字节 base64 直传内存接口(不落盘); legacy=路径接口
+        self._api_endpoint_mem = api_endpoint_mem
+        self._use_mem = (str(transport).lower() == "mem"
+                         and bool(api_endpoint_mem))
+
+    def _transcribe_mem(self, wav_bytes: bytes) -> str:
+        """内存通道: wav 字节 base64 直传, 服务端直接解码, 不产生临时文件。
+
+        契约: POST /api/v1/mem/asr/transcribe
+              {"filename":"seg.wav","source":{"type":"base64",
+               "encoding":"wav","data":"..."}}
+              → {"code": 200, "data": {"text": "..."}}
+        """
+        import base64
+
+        payload = {
+            "filename": "seg.wav",
+            "source": {
+                "type": "base64",
+                "encoding": "wav",
+                "data": base64.b64encode(wav_bytes).decode("ascii"),
+            },
+        }
+        resp = requests.post(self._api_endpoint_mem, json=payload,
+                             timeout=self._timeout)
+        resp.raise_for_status()
+        body = resp.json()
+        if str(body.get("code", 0)) != "200":
+            raise AsrError(f"ASR失败: {body.get('msg') or body}")
+        return ((body.get("data") or {}).get("text") or "").strip()
 
     def _transcribe_local(self, wav_bytes: bytes) -> str:
         """本地ASR服务: 音频先落盘, 按本机绝对路径请求。
@@ -62,6 +93,9 @@ class AsrClient:
         """
         import os
         import tempfile
+
+        if self._use_mem:
+            return self._transcribe_mem(wav_bytes)
 
         fd, path = tempfile.mkstemp(prefix="asr_seg_", suffix=".wav")
         os.close(fd)

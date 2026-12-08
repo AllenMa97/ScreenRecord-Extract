@@ -16,6 +16,8 @@ import time
 from dataclasses import dataclass
 from typing import Iterable, List, Optional, Tuple
 
+import base64
+
 import cv2
 
 
@@ -46,6 +48,13 @@ class YoloElementDetector:
                                       cfg.get("voice_yolo_timeout", 30)))
         self._cooldown = float(cfg.get("element_cooldown",
                                        cfg.get("voice_yolo_cooldown", 60)))
+        # 传输通道: mem=JPEG base64 直传(/api/v1/mem/yolo/element), 不落盘
+        self._endpoint_mem = str(
+            cfg.get("element_endpoint_mem")
+            or cfg.get("voice_yolo_endpoint_mem")
+            or "")
+        self._use_mem = (str(cfg.get("transport", "legacy")).lower() == "mem"
+                         and bool(self._endpoint_mem))
         self._fail_until = 0.0
 
     def detect(self, frame, classes: Optional[Iterable[str]] = None
@@ -56,6 +65,10 @@ class YoloElementDetector:
             return []
         try:
             import requests
+            if self._use_mem:
+                dets = self._detect_mem(frame, classes)
+                self._fail_until = 0.0
+                return dets
             fd, path = tempfile.mkstemp(prefix="element_", suffix=".jpg")
             os.close(fd)
             try:
@@ -88,6 +101,36 @@ class YoloElementDetector:
         except Exception:
             self._fail_until = time.time() + self._cooldown
             return []
+
+    def _detect_mem(self, frame, classes: Optional[Iterable[str]] = None
+                    ) -> List[ElementDet]:
+        """内存通道: 帧 JPEG base64 直传 /api/v1/mem/yolo/element, 不落盘。
+
+        失败抛异常, 由 detect() 统一进入熔断冷却。
+        """
+        import requests
+        ok, buf = cv2.imencode(
+            ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        if not ok:
+            raise RuntimeError("yolo element JPEG 编码失败")
+        item = {
+            "id": "frame",
+            "filename": "frame.jpg",
+            "source": {
+                "type": "base64",
+                "encoding": "jpeg",
+                "data": base64.b64encode(buf.tobytes()).decode("ascii"),
+            },
+        }
+        resp = requests.post(
+            self._endpoint_mem,
+            json={"items": [item], "conf": self._conf, "iou": self._iou},
+            timeout=self._timeout)
+        data = resp.json()
+        if resp.status_code != 200 or (
+                isinstance(data, dict) and data.get("code", 0) != 0):
+            raise RuntimeError(f"yolo element HTTP {resp.status_code}")
+        return self._parse(data, classes)
 
     @staticmethod
     def _parse(data: dict, classes: Optional[Iterable[str]] = None

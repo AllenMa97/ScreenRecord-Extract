@@ -26,6 +26,8 @@ import threading
 import time
 from typing import Dict, List, Optional, Tuple
 
+import base64
+
 import cv2
 
 from src.visual.bubble_detector import Bubble, parse_bubble_response
@@ -41,7 +43,8 @@ class _JobError(Exception):
 def _api_base(endpoint: str) -> str:
     """从同步端点推导任务接口根: .../api/v1/yolo。"""
     ep = (endpoint or "").strip().rstrip("/")
-    m = re.match(r"^(.*/api/v1/yolo)/(?:bubble|element)(?:/jobs)?$", ep)
+    m = re.match(r"^(.*/api/v1/(?:mem/)?yolo)/(?:bubble|element)(?:/jobs)?$",
+                 ep)
     if m:
         return m.group(1)
     return re.sub(r"/(?:bubble|element|jobs)$", "", ep)
@@ -120,6 +123,16 @@ class YoloJobPrefetcher:
             or "http://127.0.0.1:7424/api/v1/yolo/element")
         self._bubble_base = _api_base(bubble_ep)
         self._element_base = _api_base(element_ep)
+        # 传输通道: mem=后台线程按批走同步内存接口(不落盘, 无 job_id 轮询);
+        # legacy=任务式 jobs 接口。取消语义在 mem 下为"当前批次跑完即止"。
+        self._transport = str(cfg.get("transport", "legacy")).lower()
+        self._bubble_mem = str(cfg.get("yolo_endpoint_mem", "") or "")
+        self._element_mem = str(
+            cfg.get("element_endpoint_mem")
+            or cfg.get("voice_yolo_endpoint_mem")
+            or "")
+        self._use_mem = (self._transport == "mem"
+                         and bool(self._bubble_mem or self._element_mem))
         self._bubble_on = bool(cfg.get("enabled", True))
         self._element_on = bool(cfg.get("element_enabled", True))
         self._conf = float(cfg.get("yolo_conf", 0.25))
@@ -238,6 +251,9 @@ class YoloJobPrefetcher:
                 self._fail([fid for fid, _, _ in batch])
 
     def _process(self, batch: List[Tuple[int, bytes, int]]) -> None:
+        if self._use_mem:
+            self._process_mem(batch)
+            return
         tmpdir = tempfile.mkdtemp(prefix="yolojob_")
         items: List[dict] = []
         widths: Dict[int, int] = {}
@@ -256,6 +272,74 @@ class YoloJobPrefetcher:
                                self._econf, self._eiou)
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def _process_mem(self, batch: List[Tuple[int, bytes, int]]) -> None:
+        """内存通道: 整批 JPEG base64 一次同步请求, 不落盘、无 job_id。"""
+        items: List[dict] = []
+        widths: Dict[int, int] = {}
+        for fid, buf, width in batch:
+            items.append({
+                "id": fid,
+                "filename": f"{fid}.jpg",
+                "source": {
+                    "type": "base64",
+                    "encoding": "jpeg",
+                    "data": base64.b64encode(buf).decode("ascii"),
+                },
+            })
+            widths[fid] = width
+        if self._bubble_on and self._bubble_mem:
+            self._run_kind_mem("bubble", self._bubble_mem, items, widths)
+        if self._element_on and self._element_mem:
+            self._run_kind_mem("element", self._element_mem, items, widths)
+
+    def _run_kind_mem(self, kind: str, url: str, items: List[dict],
+                      widths: Dict[int, int]) -> None:
+        """同步内存批量检测; 失败则把整批标记为失败, 由消费端回退同步检测。"""
+        import requests
+
+        table = self._bubble if kind == "bubble" else self._element
+        failed = (self._failed_bubble if kind == "bubble"
+                  else self._failed_element)
+        conf = self._conf if kind == "bubble" else self._econf
+        iou = self._iou if kind == "bubble" else self._eiou
+        try:
+            resp = requests.post(
+                url,
+                json={"items": items, "conf": conf, "iou": iou},
+                timeout=max(30.0, self._job_timeout))
+            data = resp.json()
+            if (resp.status_code != 200 or not isinstance(data, dict)
+                    or data.get("code", 0) != 0):
+                raise _JobError(f"mem {kind} HTTP {resp.status_code}")
+            results = list(data.get("results") or [])
+        except Exception as exc:
+            logger.warning("YOLO %s 内存批量失败: %s", kind, exc)
+            with self._cv:
+                for it in items:
+                    failed.add(int(it["id"]))
+                self._cv.notify_all()
+            return
+
+        parsed: Dict[int, list] = {}
+        for item in results:
+            try:
+                fid = int(item.get("id"))
+            except (TypeError, ValueError):
+                continue
+            if item.get("code", -1) != 0:
+                parsed[fid] = []
+                continue
+            if kind == "bubble":
+                parsed[fid] = parse_bubble_response(
+                    {"results": [item]}, widths.get(fid, 0))
+            else:
+                parsed[fid] = YoloElementDetector._parse({"results": [item]})
+        with self._cv:
+            for it in items:
+                fid = int(it["id"])
+                table[fid] = parsed.get(fid, [])
+            self._cv.notify_all()
 
     def _run_kind(self, kind: str, base: str, items: List[dict],
                   widths: Dict[int, int], conf: float, iou: float) -> None:

@@ -23,6 +23,8 @@ import time
 from dataclasses import dataclass
 from typing import Iterable, List, Optional, Tuple
 
+import base64
+
 import cv2
 import numpy as np
 
@@ -145,6 +147,10 @@ class YoloBubbleDetector(BaseBubbleDetector):
         self._conf = float(cfg.get("yolo_conf", 0.25))
         self._iou = float(cfg.get("yolo_iou", 0.5))
         self._timeout = float(cfg.get("yolo_timeout", 30))
+        # 传输通道: mem=JPEG base64 直传(/api/v1/mem/yolo/bubble), 不落盘
+        self._endpoint_mem = str(cfg.get("yolo_endpoint_mem", "") or "")
+        self._use_mem = (str(cfg.get("transport", "legacy")).lower() == "mem"
+                         and bool(self._endpoint_mem))
         # 文档 2.5: 长截图/纯文本气泡上 YOLO 召回有限; 零框或失败时回退 classic,
         # 避免因为模型漏检把正文一起丢掉。
         self._fallback = (ClassicBubbleDetector(cfg)
@@ -182,6 +188,8 @@ class YoloBubbleDetector(BaseBubbleDetector):
                      frame_id: Optional[int] = None
                      ) -> Optional[List[Bubble]]:
         """返回 None 表示调用失败(触发熔断); 返回 [] 表示成功但无气泡。"""
+        if self._use_mem:
+            return self._detect_mem(frame, frame_id)
         fd, path = tempfile.mkstemp(prefix="bubble_", suffix=".jpg")
         try:
             os.close(fd)
@@ -214,6 +222,40 @@ class YoloBubbleDetector(BaseBubbleDetector):
                 os.remove(path)
             except OSError:
                 pass
+
+    def _detect_mem(self, frame: np.ndarray,
+                    frame_id: Optional[int] = None
+                    ) -> Optional[List[Bubble]]:
+        """内存通道: 帧 JPEG base64 直传 /api/v1/mem/yolo/bubble, 不落盘。"""
+        try:
+            ok, buf = cv2.imencode(
+                ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            if not ok:
+                return None
+            fid = str(frame_id) if frame_id is not None else "frame"
+            item = {
+                "id": fid,
+                "filename": f"f{frame_id}.jpg" if frame_id is not None
+                else "frame.jpg",
+                "source": {
+                    "type": "base64",
+                    "encoding": "jpeg",
+                    "data": base64.b64encode(buf.tobytes()).decode("ascii"),
+                },
+            }
+            import requests
+            resp = requests.post(
+                self._endpoint_mem,
+                json={"items": [item], "conf": self._conf, "iou": self._iou},
+                timeout=self._timeout)
+            data = resp.json()
+            # 契约与新路径接口一致: 外层 code 恒为 0, 逐图成败看 results[].code
+            if resp.status_code != 200 or (
+                    isinstance(data, dict) and data.get("code", 0) != 0):
+                return None
+            return self._parse_response(data, int(frame.shape[1]))
+        except Exception:
+            return None
 
     def _parse_response(self, data: dict,
                         frame_width: int = 0) -> List[Bubble]:

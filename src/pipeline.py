@@ -685,6 +685,8 @@ class ExtractionPipeline:
             max_retries=int(cfg.get("max_retries", 3)),
             mode=str(cfg.get("mode", "openai")),
             api_endpoint=str(cfg.get("api_endpoint", "")),
+            api_endpoint_mem=str(cfg.get("api_endpoint_mem", "") or ""),
+            transport=str(cfg.get("transport", "legacy")),
         )
 
     @staticmethod
