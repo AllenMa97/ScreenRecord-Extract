@@ -77,9 +77,9 @@ def gt_expected_text(g: dict) -> str:
 
     语音: 屏上有转文字气泡 → 期望转写文本; 否则只有"被点开且录到声音"的才期望
     语音内容(音频注入); 未点开/未录到声音的语音**不应**产出任何文本(幻觉检查)。
-    表情包/图片/系统行: 不应产出文本。
+    表情包/图片/系统行/合并转发卡片: 不应强制产出文本(卡片作为整体被装饰过滤也合理)。
     """
-    if g["kind"] in ("system", "sticker", "image"):
+    if g["kind"] in ("system", "sticker", "image", "merged"):
         return ""
     if g["kind"] == "voice":
         if g.get("screen_text"):
@@ -98,6 +98,10 @@ def gt_optional_texts(msgs: List[dict]) -> List[str]:
             out.append(g["quote_text"])
         if g["kind"] in ("transfer", "redpacket") and g.get("screen_text"):
             out.append(g["screen_text"])
+        if g["kind"] == "merged" and g.get("screen_text"):
+            # 合并转发卡片: 整张卡片一条, 内部预览行被拆出也只算"可选"而非幻觉
+            out.append(g["screen_text"])
+            out.extend(x for x in g.get("screen_text", "").split(" / ") if x)
     return out
 
 
