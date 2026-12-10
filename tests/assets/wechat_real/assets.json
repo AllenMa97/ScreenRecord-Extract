@@ -15,6 +15,10 @@
     "c": {
       "path": "D:\\聊天记录视频\\自行模拟对话记录3.mp4",
       "t": 20.0
+    },
+    "d": {
+      "path": "D:\\聊天记录视频\\440517675665089E0F5DDAE4CE31F4BA.mp4",
+      "t": 8.0
     }
   },
   "geometry": {
@@ -257,6 +261,32 @@
         413,
         226
       ]
+    },
+    "d": {
+      "chrome_top": [
+        0,
+        0,
+        576,
+        140
+      ],
+      "chrome_bottom": [
+        0,
+        1140,
+        576,
+        1280
+      ],
+      "avatar_recv": [
+        12,
+        655,
+        80,
+        723
+      ],
+      "avatar_sent": [
+        502,
+        374,
+        564,
+        436
+      ]
     }
   },
   "assets": {
@@ -480,6 +510,58 @@
         432,
         685
       ]
+    },
+    "chrome_top_d": {
+      "file": "chrome_top_d.png",
+      "box": [
+        0,
+        0,
+        432,
+        105
+      ],
+      "size": [
+        432,
+        105
+      ]
+    },
+    "chrome_bottom_d": {
+      "file": "chrome_bottom_d.png",
+      "box": [
+        0,
+        855,
+        432,
+        960
+      ],
+      "size": [
+        432,
+        105
+      ]
+    },
+    "avatar_recv_d": {
+      "file": "avatar_recv_d.png",
+      "box": [
+        9,
+        491,
+        60,
+        542
+      ],
+      "size": [
+        51,
+        51
+      ]
+    },
+    "avatar_sent_d": {
+      "file": "avatar_sent_d.png",
+      "box": [
+        376,
+        280,
+        422,
+        326
+      ],
+      "size": [
+        46,
+        46
+      ]
     }
   },
   "themes": {
@@ -652,6 +734,147 @@
       ],
       "wallpaper": "wallpaper_c.png",
       "note": "紫色气泡 App: 顶部反诈横幅 + 底部 4 图标 Tab 栏 + 固定模糊照片壁纸; 语音气泡=12 根波形条+时长, 气泡宽度与时长无关"
+    },
+    "d": {
+      "geometry": {
+        "top_chrome_h": 105,
+        "bottom_chrome_y": 855,
+        "view_top": 105,
+        "view_bottom": 855,
+        "view_h": 750,
+        "avatar": 48,
+        "avatar_x_recv": 9,
+        "avatar_x_sent": 376,
+        "avatar_y_off": 0,
+        "avatar_radius": 24,
+        "min_block_h": 54,
+        "msg_gap": 30,
+        "recv_body_x0": 72,
+        "sent_body_x1": 360,
+        "tail_w": 0,
+        "bubble_radius": 10,
+        "bubble_max_w": 278,
+        "bubble_min_h_recv": 44,
+        "bubble_min_h_sent": 44,
+        "pad_x": 12,
+        "pad_v": 12,
+        "line_h": 30,
+        "font_size": 24,
+        "sys_pad_top": 14,
+        "sys_pad_bottom": 12,
+        "sys_font_size": 16,
+        "voice_pad": 12,
+        "voice_icon_w": 18,
+        "voice_icon_h": 22,
+        "voice_text_gap": 8,
+        "bubble_ts": 1,
+        "ts_h": 26,
+        "ts_font": 15
+      },
+      "colors": {
+        "bg": [
+          242,
+          242,
+          242
+        ],
+        "sent": [
+          2,
+          43,
+          227
+        ],
+        "recv": [
+          255,
+          255,
+          255
+        ],
+        "text": [
+          54,
+          54,
+          54
+        ],
+        "sent_text": [
+          255,
+          255,
+          255
+        ],
+        "sys": [
+          168,
+          168,
+          168
+        ],
+        "quote_bg": [
+          240,
+          240,
+          240
+        ],
+        "quote_text": [
+          150,
+          150,
+          150
+        ],
+        "transfer": [
+          250,
+          157,
+          59
+        ],
+        "redpacket": [
+          250,
+          81,
+          81
+        ],
+        "card_text": [
+          255,
+          255,
+          255
+        ],
+        "unread_dot": [
+          253,
+          48,
+          85
+        ],
+        "ts_recv": [
+          168,
+          168,
+          168
+        ],
+        "ts_sent": [
+          225,
+          232,
+          255
+        ],
+        "check": [
+          119,
+          198,
+          77
+        ]
+      },
+      "voice_width_anchors": [
+        [
+          1,
+          110
+        ],
+        [
+          3,
+          132
+        ],
+        [
+          6,
+          158
+        ],
+        [
+          10,
+          182
+        ],
+        [
+          20,
+          205
+        ],
+        [
+          60,
+          232
+        ]
+      ],
+      "note": "第三方蓝气泡 IM(源 576x1280 ×0.75): 圆形头像/无尾巴/气泡内嵌时间戳/发侧绿色双勾/蓝色发送气泡"
     }
   }
 }

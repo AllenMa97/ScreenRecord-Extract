@@ -34,7 +34,12 @@ SOURCES = {
     "a": (r"D:\聊天记录视频\带音频记录1.mp4", 20.0),
     "b": (r"D:\聊天记录视频\自行模拟对话记录2.mp4", 40.0),
     "c": (r"D:\聊天记录视频\自行模拟对话记录3.mp4", 20.0),
+    # 第三方 IM(蓝气泡 App), 576x1280 → 统一缩放 0.75 到 432x960
+    "d": (r"D:\聊天记录视频\440517675665089E0F5DDAE4CE31F4BA.mp4", 8.0),
 }
+
+# 主题 d 源视频缩放比(576x1280 → 432x960, 整数比 3/4)
+THEME_D_SCALE = 0.75
 
 # ---- 实测常量 (432x960, 由 tools 侧逐像素测量, 见文件末尾 measure 注释) -------------
 # 顶栏 0..98(第 98 行是导航栏下沿 1px 发丝线 235), 底栏 879..959(879 为发丝线 232)
@@ -171,6 +176,69 @@ THEME_C_VOICE = {
     "label_font": 18,
 }
 
+# ---- 主题 d(第三方蓝气泡 IM) 逐像素实测(源 576x1280, 下列为 ×0.75 后的值) -------------
+# 源帧测量: 顶栏 0..152; 输入栏上沿 1140(其下 1140..1212 输入栏 + 1212..1280 导航条);
+# 蓝泡 x112..480(右沿 360), 白泡左沿 x96(→72); 圆头像 收(12,655,68px) 发(502,374,62px);
+# 气泡无尾巴, 圆角 R≈8; 每个气泡右下角内嵌"上午 11:33", 发侧额外带绿色双勾。
+def _d(v):
+    return int(round(v * THEME_D_SCALE))
+
+
+THEME_D_GEOMETRY = {
+    "top_chrome_h": _d(140),
+    "bottom_chrome_y": _d(1140),
+    "view_top": _d(140),
+    "view_bottom": _d(1140),
+    "view_h": _d(1140 - 140),
+    "avatar": _d(64),
+    "avatar_x_recv": _d(12),
+    "avatar_x_sent": _d(502),
+    "avatar_y_off": 0,
+    "avatar_radius": _d(32),                # 圆形头像
+    "min_block_h": _d(72),
+    "msg_gap": _d(40),
+    "recv_body_x0": _d(96),
+    "sent_body_x1": _d(480),
+    "tail_w": 0,
+    "bubble_radius": 10,
+    "bubble_max_w": _d(370),
+    "bubble_min_h_recv": 44,
+    "bubble_min_h_sent": 44,
+    "pad_x": 12,
+    "pad_v": 12,
+    "line_h": 30,
+    "font_size": 24,
+    "sys_pad_top": 14,
+    "sys_pad_bottom": 12,
+    "sys_font_size": 16,
+    "voice_pad": 12,
+    "voice_icon_w": 18,
+    "voice_icon_h": 22,
+    "voice_text_gap": 8,
+    # 主题 d 专有: 气泡内嵌时间戳条
+    "bubble_ts": 1,
+    "ts_h": 26,
+    "ts_font": 15,
+}
+
+THEME_D_COLORS = {
+    "bg": [242, 242, 242],
+    "sent": [2, 43, 227],                   # 实测蓝泡中位色
+    "recv": [255, 255, 255],
+    "text": [54, 54, 54],
+    "sent_text": [255, 255, 255],
+    "sys": [168, 168, 168],
+    "quote_bg": [240, 240, 240],
+    "quote_text": [150, 150, 150],
+    "transfer": [250, 157, 59],
+    "redpacket": [250, 81, 81],
+    "card_text": [255, 255, 255],
+    "unread_dot": [253, 48, 85],
+    "ts_recv": [168, 168, 168],             # 白泡上的灰色时间戳
+    "ts_sent": [225, 232, 255],             # 蓝泡上的浅色时间戳
+    "check": [119, 198, 77],                # 已读双勾绿
+}
+
 # ---- 裁取框 (x0, y0, x1, y1) ----------------------------------------------------
 CROPS = {
     "a": {
@@ -198,6 +266,13 @@ CROPS = {
         # t=20s 帧: recv 气泡 y257..304 → 头像 y259..306; sent 气泡 y176..225 → 头像 y178..225
         "avatar_recv": (18, 259, 66, 307),
         "avatar_sent": (365, 178, 413, 226),
+    },
+    "d": {
+        # 源 576x1280 坐标, 保存时统一 ×0.75 缩放到 432x960; 上沿裁到 140 避开首条气泡残片
+        "chrome_top": (0, 0, 576, 140),
+        "chrome_bottom": (0, 1140, 576, 1280),
+        "avatar_recv": (12, 655, 80, 723),
+        "avatar_sent": (502, 374, 564, 436),
     },
 }
 
@@ -307,6 +382,14 @@ def main() -> None:
                 "note": "紫色气泡 App: 顶部反诈横幅 + 底部 4 图标 Tab 栏 + 固定模糊照片壁纸; "
                         "语音气泡=12 根波形条+时长, 气泡宽度与时长无关",
             },
+            "d": {
+                "geometry": THEME_D_GEOMETRY,
+                "colors": THEME_D_COLORS,
+                "voice_width_anchors": [[1, 110], [3, 132], [6, 158], [10, 182],
+                                        [20, 205], [60, 232]],
+                "note": "第三方蓝气泡 IM(源 576x1280 ×0.75): 圆形头像/无尾巴/气泡内嵌时间戳/"
+                        "发侧绿色双勾/蓝色发送气泡",
+            },
         },
     }
     for tag, (path, t) in SOURCES.items():
@@ -315,24 +398,44 @@ def main() -> None:
             continue
         frame = grab_frame(path, t)
         h, w, _ = frame.shape
-        assert (w, h) == (432, 960), f"unexpected resolution {w}x{h} for {path}"
+        if tag != "d":
+            assert (w, h) == (432, 960), f"unexpected resolution {w}x{h} for {path}"
         for name, (x0, y0, x1, y1) in CROPS[tag].items():
             crop = frame[y0:y1, x0:x1]
+            if tag == "d":
+                # 576x1280 → 432x960, 与 THEME_D_* 常量同一缩放比
+                crop = np.array(Image.fromarray(crop).resize(
+                    (_d(x1 - x0), _d(y1 - y0)), Image.LANCZOS))
+                bw, bh = _d(x1 - x0), _d(y1 - y0)
+                bx, by = _d(x0), _d(y0)
+            else:
+                bw, bh, bx, by = x1 - x0, y1 - y0, x0, y0
             fn = f"{name}_{tag}.png"
             Image.fromarray(crop).save(OUT / fn)
             manifest["assets"][f"{name}_{tag}"] = {
-                "file": fn, "box": [x0, y0, x1, y1], "size": [x1 - x0, y1 - y0],
+                "file": fn, "box": [bx, by, bx + bw, by + bh], "size": [bw, bh],
             }
-            print(f"[ok] {fn}  {x1 - x0}x{y1 - y0}  from {tag}@{t}s")
+            print(f"[ok] {fn}  {bw}x{bh}  from {tag}@{t}s")
         if tag == "c":
-            wp = build_wallpaper(path, C_VIEW_TOP, C_VIEW_BOTTOM)
-            Image.fromarray(wp).save(OUT / "wallpaper_c.png")
-            manifest["assets"]["wallpaper_c"] = {
-                "file": "wallpaper_c.png",
-                "box": [0, C_VIEW_TOP, 432, C_VIEW_BOTTOM],
-                "size": [432, C_VIEW_H],
-            }
-            print(f"[ok] wallpaper_c.png  432x{C_VIEW_H}  (多帧中位数重建, 固定不随内容滚动)")
+            try:
+                wp = build_wallpaper(path, C_VIEW_TOP, C_VIEW_BOTTOM)
+                Image.fromarray(wp).save(OUT / "wallpaper_c.png")
+                manifest["assets"]["wallpaper_c"] = {
+                    "file": "wallpaper_c.png",
+                    "box": [0, C_VIEW_TOP, 432, C_VIEW_BOTTOM],
+                    "size": [432, C_VIEW_H],
+                }
+                print(f"[ok] wallpaper_c.png  432x{C_VIEW_H}  (多帧中位数重建, 固定不随内容滚动)")
+            except MemoryError as e:
+                # 壁纸重建要叠 95 帧, 偶发内存不足; 保留旧壁纸不影响其它主题裁取
+                old = OUT / "wallpaper_c.png"
+                print(f"[warn] wallpaper_c 重建内存不足, 沿用旧文件({old.exists()}): {e}")
+                if old.exists():
+                    manifest["assets"]["wallpaper_c"] = {
+                        "file": "wallpaper_c.png",
+                        "box": [0, C_VIEW_TOP, 432, C_VIEW_BOTTOM],
+                        "size": [432, C_VIEW_H],
+                    }
     (OUT / "assets.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"[done] {OUT}")

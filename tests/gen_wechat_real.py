@@ -15,9 +15,10 @@
         音频段/期望次序) + 逐帧文本行标签(可查 OCR 天花板)。
 
 用法 / Usage:
-    python tests/gen_wechat_real.py                 # 生成 v1/v2/v2b/v3/v4 五条
+    python tests/gen_wechat_real.py                 # 生成全部场景(v1~v9)
     python tests/gen_wechat_real.py --only v1
     python tests/gen_wechat_real.py --only v4       # 紫色气泡 App(主题 c)
+    python tests/gen_wechat_real.py --only v9       # 第三方蓝气泡 IM(主题 d)
     python tests/gen_wechat_real.py --only v1 --preview 3,12.5,40   # 只出预览帧(不编码)
 """
 from __future__ import annotations
@@ -213,6 +214,8 @@ class Doc:
         self.image: Optional[Image.Image] = None
         self._assets = self._load_assets(theme)
         self._wave = THEME.get("voice_style") == "wave"
+        self._bubble_ts = bool(G.get("bubble_ts"))
+        self.clock = self._clock_labels()
         self._build()
 
     # -- 素材 ---------------------------------------------------------------
@@ -278,6 +281,8 @@ class Doc:
             bw = int(max(font.getlength(l) for l in lines) + 2 * G["pad_x"])
             bw = min(bw, G["bubble_max_w"])
             th = 2 * G["pad_v"] + len(lines) * G["line_h"]
+            if self._bubble_ts:
+                th += int(G.get("ts_h", 26))      # 底部内嵌时间戳条
             bh = max(th, min_h)
             h = max(bh, block_min)
             info = {"kind": kind, "lines": lines, "bw": bw, "bh": bh, "th": th}
@@ -292,6 +297,8 @@ class Doc:
         if kind == "voice":
             bw = self._voice_width(m["dur"])
             bh = max(43, min_h)
+            if self._bubble_ts:
+                bh += int(G.get("ts_h", 26))
             h = max(bh, block_min)
             info = {"kind": kind, "bw": bw, "bh": bh}
             tr = m.get("transcript") or ""
@@ -311,6 +318,11 @@ class Doc:
             return (max(96, block_min), {"kind": kind, "iw": 96, "ih": 96})
         if kind in ("transfer", "redpacket"):
             return (max(74, block_min), {"kind": kind, "bw": 210, "bh": 74})
+        if kind == "merged":
+            # 合并转发"聊天记录"卡片: 标题 + n 行预览 + 分隔线 + 底部"聊天记录"
+            bw = 268
+            bh = 16 + 24 + 8 + len(m["lines"]) * 21 + 12 + 1 + 12 + 20 + 14
+            return (max(bh, block_min), {"kind": kind, "bw": bw, "bh": bh})
         raise ValueError(f"unknown kind {kind}")
 
     def _build(self) -> None:
@@ -390,14 +402,59 @@ class Doc:
         x = G["avatar_x_recv"] if side == "收" else G["avatar_x_sent"]
         y = y0 + int(G.get("avatar_y_off", 0))
         r = int(G.get("avatar_radius", 0))
+        want = int(G.get("avatar", av.size[0]))
+        if av.size != (want, want):
+            av = av.resize((want, want), Image.LANCZOS)
         if r > 0:
-            # 圆角头像: 裁图四角带的是真实壁纸, 贴到合成壁纸上要用圆角蒙版抠掉
+            # 圆角/圆形头像: 裁图四角带的是真实壁纸, 贴到合成壁纸上要用蒙版抠掉
             mask = Image.new("L", av.size, 0)
             ImageDraw.Draw(mask).rounded_rectangle((0, 0, av.width - 1, av.height - 1),
                                                    radius=r, fill=255)
             img.paste(av, (x, y), mask)
         else:
             img.paste(av, (x, y))
+
+    # -- 主题 d: 气泡内嵌时间戳 + 已读双勾 -----------------------------------
+    def _clock_labels(self) -> Dict[int, str]:
+        """给每条非系统消息排一个墙上时钟(11:32 起, 每条 +2 分钟), 模拟第三方 IM。"""
+        if not G.get("bubble_ts"):
+            return {}
+        total_min = 11 * 60 + 32
+        out: Dict[int, str] = {}
+        for i, m in enumerate(self.msgs):
+            if m["kind"] == "system":
+                continue
+            hh, mm = divmod(total_min, 60)
+            period = "上午" if hh < 12 else "下午"
+            hh12 = hh if hh <= 12 else hh - 12
+            out[i] = f"{period} {hh12}:{mm:02d}"
+            total_min += 2
+        return out
+
+    def _draw_checks(self, d, x_right: int, cy: float, color) -> int:
+        """已读双勾(两个小对勾), 返回双勾占用的宽度。"""
+        s = 7
+        for k in range(2):
+            ox = x_right - (2 - k) * 9
+            d.line([(ox, cy), (ox + 3, cy + 3)], fill=color, width=2)
+            d.line([(ox + 3, cy + 3), (ox + s, cy - 3)], fill=color, width=2)
+        return 16
+
+    def _draw_bubble_ts(self, d, img, side: str, x0: int, x1: int,
+                        y0: int, bh: int, label: str) -> None:
+        """气泡右下角内嵌时间戳(发侧带绿色双勾)。时间戳是装饰, 不属于消息正文。"""
+        tsf = load_font(int(G.get("ts_font", 15)), 400)
+        ts_h = int(G.get("ts_h", 26))
+        if side == "发":
+            col = tuple(COL.get("ts_sent", (225, 232, 255)))
+        else:
+            col = tuple(COL.get("ts_recv", (168, 168, 168)))
+        tw = tsf.getlength(label)
+        rx = x1 - G["pad_x"]
+        cy = y0 + bh - ts_h / 2.0
+        if side == "发":
+            self._draw_checks(d, int(rx - tw - 6), cy, tuple(COL.get("check", (119, 198, 77))))
+        self._draw_text(d, img, label, (rx - tw, cy), tsf, col, "bubble_ts")
 
     def _draw_block(self, img, d, i, m, y0, h, info) -> None:
         kind = info["kind"]
@@ -423,11 +480,16 @@ class Doc:
             x1 = x0 + bw
             self._bubble(img, d, x0, y0, x1, y0 + bh, fill, side)
             font = load_font(G["font_size"])
-            oy = (bh - info["th"]) / 2.0          # 气泡被最小高度撑高时, 文本块垂直居中
+            if self._bubble_ts:
+                oy = 0.0          # 时间戳占了底部条, 正文顶部对齐
+            else:
+                oy = (bh - info["th"]) / 2.0   # 气泡被最小高度撑高时, 文本块垂直居中
             for k, line in enumerate(info["lines"]):
                 cy = y0 + oy + G["pad_v"] + k * G["line_h"] + G["line_h"] / 2.0
                 self._draw_text(d, img, line, (x0 + G["pad_x"], cy), font, ink, "message")
             blk.bubble = (x0, y0, x1, y0 + bh)
+            if self._bubble_ts:
+                self._draw_bubble_ts(d, img, side, x0, x1, y0, bh, self.clock[i])
             if kind == "quote":
                 qy = y0 + bh + 6
                 qx0 = x0 if side == "收" else x1 - info["qw"]
@@ -461,7 +523,8 @@ class Doc:
             else:
                 lf = load_font(17)
                 iw, ih = G["voice_icon_w"], G["voice_icon_h"]
-                iy = y0 + (bh - ih) // 2
+                ts_h = int(G.get("ts_h", 26)) if self._bubble_ts else 0
+                iy = y0 + (bh - ts_h - ih) // 2
                 if side == "收":
                     ix = x0 + G["voice_pad"]
                     lx = ix + iw + G["voice_text_gap"]
@@ -469,12 +532,18 @@ class Doc:
                     ix = x1 - G["voice_pad"] - iw
                     lx = ix - G["voice_text_gap"] - lf.getlength(label)
                 # 图标在帧合成阶段按播放状态重绘, 这里先画静态版本
-                icon = make_voice_icon(side, 2)
+                icon_col = tuple(COL.get("sent_text", (17, 17, 17))) if (
+                    self._bubble_ts and side == "发") else (17, 17, 17)
+                icon = make_voice_icon(side, 2, color=icon_col)
                 img.paste(icon, (ix, iy), icon)
-                self._draw_text(d, img, label, (lx, y0 + bh / 2.0), lf, ink, "voice_label")
+                self._draw_text(d, img, label,
+                                (lx, iy + ih / 2.0), lf, ink, "voice_label")
                 blk.bubble = (x0, y0, x1, y0 + bh)
                 blk.icon = (ix, iy, ix + iw, iy + ih)
-            if side == "收":
+            if self._bubble_ts:
+                self._draw_bubble_ts(d, img, side, x0, x1, y0, bh, self.clock[i])
+            # 未读红点是微信样式; 主题 d(第三方 IM)没有这个元素, 不画
+            if side == "收" and "dot_dx" in G:
                 blk.dot = (x1 + G.get("dot_dx", 12),
                            y0 + (dot_dy if dot_dy is not None else bh // 2))
             if info.get("tlines"):
@@ -518,6 +587,32 @@ class Doc:
                 self._draw_text(d, img, f'¥{m["amount"]}', (x0 + 16, y0 + 52),
                                 load_font(18), white, "card")
             blk.bubble = (x0, y0, x1, y0 + bh)
+        elif kind == "merged":
+            # 微信"聊天记录"合并转发卡片: 整张卡片是一条消息, 内部预览行不是独立消息
+            bw, bh = info["bw"], info["bh"]
+            x0 = recv_x0 if side == "收" else sent_x1 - bw
+            x1 = x0 + bw
+            self._bubble(img, d, x0, y0, x1, y0 + bh, fill, side)
+            tf = load_font(16, 600)
+            lf = load_font(14, 400)
+            ff = load_font(13, 400)
+            yy = y0 + 16 + 12
+            self._draw_text(d, img, m["title"], (x0 + 14, yy), tf,
+                            tuple(COL["text"]), "merged")
+            yy += 8 + 12
+            for ln in m["lines"]:
+                yy += 21
+                self._draw_text(d, img, ln, (x0 + 14, yy - 10), lf,
+                                tuple(COL.get("quote_text", (120, 120, 120))), "merged")
+            yy += 12
+            d.line([(x0 + 14, yy), (x1 - 14, yy)],
+                   fill=tuple(COL.get("quote_bg", (240, 240, 240))), width=1)
+            yy += 12 + 10
+            ft = "聊天记录"
+            self._draw_text(d, img, ft,
+                            ((x0 + x1) / 2.0 - ff.getlength(ft) / 2.0, yy), ff,
+                            tuple(COL.get("quote_text", (120, 120, 120))), "merged")
+            blk.bubble = (x0, y0, x1, y0 + bh)
         self.blocks.append(blk)
 
 
@@ -536,13 +631,40 @@ def clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
 
+# 输入法面板: 弹起时上沿所在的屏幕 y(面板遮住 KB_PANEL_TOP..H, 约 42% 屏高)。
+# 真实微信键盘高度随机型变化, 432x960 上实测约 390~410px, 取 404。
+KB_PANEL_TOP = H - 404
+
+
+def _kb_top_now(kb_segs: Sequence[Tuple], t: float) -> float:
+    """t 时刻键盘面板上沿(无动画段时取最近段终点; 初始完全藏在屏下)。"""
+    top = float(H)
+    for s in kb_segs:
+        if t >= s[2]:
+            top = float(s[4])
+        elif t >= s[1]:
+            _, t0, t1, y0, y1 = s
+            k = clamp((t - t0) / max(1e-6, t1 - t0), 0.0, 1.0)
+            k = k * k * (3 - 2 * k)
+            return y0 + (y1 - y0) * k
+    return top
+
+
+def simulate_keyboard(kb_segs: Sequence[Tuple], n_frames: int) -> np.ndarray:
+    """逐帧键盘上沿 y(=H 表示完全隐藏)。"""
+    return np.array([_kb_top_now(kb_segs, f / float(FPS)) for f in range(n_frames)],
+                    dtype=np.float64)
+
+
 def plan_timeline(msgs: List[Dict], doc: Doc, script: Sequence, start_off: int):
-    """把脚本展开成 (滚动段, 播放事件, 总时长)。"""
+    """把脚本展开成 (滚动段, 播放事件, 键盘段, 草稿事件, 总时长)。"""
     max_off = max(0, doc.height - VIEW_H)
     off = clamp(start_off, 0, max_off)
     t = 0.0
     segs: List[Tuple] = []
     plays: List[Play] = []
+    kb_segs: List[Tuple] = []
+    drafts: List[Tuple[float, str]] = []
     played = set()
 
     def add_drag(delta, dur):
@@ -603,10 +725,18 @@ def plan_timeline(msgs: List[Dict], doc: Doc, script: Sequence, start_off: int):
                     cands = [i]
             for i in cands:
                 do_play(i)
+        elif a[0] == "kb":
+            # 键盘滑入/滑出: top 从 H(完全藏在屏下) 动到 KB_PANEL_TOP
+            target = KB_PANEL_TOP if int(a[1]) == 1 else H
+            kb_segs.append(("kb", t, t + float(a[2]), float(_kb_top_now(kb_segs, t)),
+                            float(target)))
+            hold(float(a[2]))
+        elif a[0] == "draft":
+            drafts.append((t, str(a[1])))
         else:
             raise ValueError(f"unknown action {a[0]}")
     hold(2.5)
-    return segs, plays, t, off
+    return segs, plays, t, off, kb_segs, drafts
 
 
 def simulate_scroll(segs: Sequence[Tuple], n_frames: int, max_off: int) -> np.ndarray:
@@ -630,7 +760,9 @@ def simulate_scroll(segs: Sequence[Tuple], n_frames: int, max_off: int) -> np.nd
 # 帧合成
 # ---------------------------------------------------------------------------
 class Composer:
-    def __init__(self, doc: Doc, theme: str, plays: List[Play]):
+    def __init__(self, doc: Doc, theme: str, plays: List[Play],
+                 kb_tops: Optional[np.ndarray] = None,
+                 drafts: Optional[Sequence[Tuple[float, str]]] = None):
         self.doc = doc
         self.plays = plays
         self.chrome_top = doc._assets["chrome_top"]
@@ -639,11 +771,17 @@ class Composer:
         self.wave = THEME.get("voice_style") == "wave"
         self.play_by_idx = {p.idx: p for p in plays}
         self._icon_cache: Dict[Tuple[str, int], Image.Image] = {}
+        # 输入法(可选): 逐帧面板上沿 + 草稿切换事件
+        self.kb_tops = kb_tops
+        self.drafts = list(drafts or [])
 
     def _icon(self, side: str, n: int) -> Image.Image:
         key = (side, n)
         if key not in self._icon_cache:
-            self._icon_cache[key] = make_voice_icon(side, n)
+            # 主题 d 的发送气泡是深蓝底, 播放动画图标必须用浅色(默认深色会看不见)
+            col = tuple(COL.get("sent_text", (17, 17, 17))) if (
+                G.get("bubble_ts") and side == "发") else (17, 17, 17)
+            self._icon_cache[key] = make_voice_icon(side, n, color=col)
         return self._icon_cache[key]
 
     def _draw_wave(self, d, b: Block, o: int, playing: bool, t: float) -> None:
@@ -703,14 +841,16 @@ class Composer:
                             fill=fill)
                 ic = self._icon(b.side, n)
                 canvas.paste(ic, (ix, iy), ic)
-                # 播放控制胶囊(真实微信行为): 发侧在气泡左边, 收侧在气泡右边
-                chip = doc._assets["chip_play"]
-                cw, ch = chip.size
-                bx0, _, bx1, _ = b.bubble
-                cx0 = (bx0 - cw - 10) if b.side == "发" else (bx1 + 10)
-                cy0 = fy + (43 - ch) // 2
-                if VIEW_TOP <= cy0 and cy0 + ch <= VIEW_BOTTOM and 0 <= cx0 <= W - cw:
-                    canvas.paste(chip, (int(cx0), int(cy0)))
+                # 播放控制胶囊(真实微信行为): 发侧在气泡左边, 收侧在气泡右边;
+                # 主题 d 是第三方 IM, 没有这个胶囊
+                if not G.get("bubble_ts"):
+                    chip = doc._assets["chip_play"]
+                    cw, ch = chip.size
+                    bx0, _, bx1, _ = b.bubble
+                    cx0 = (bx0 - cw - 10) if b.side == "发" else (bx1 + 10)
+                    cy0 = fy + (43 - ch) // 2
+                    if VIEW_TOP <= cy0 and cy0 + ch <= VIEW_BOTTOM and 0 <= cx0 <= W - cw:
+                        canvas.paste(chip, (int(cx0), int(cy0)))
 
         if scrolling:
             # 右侧滚动指示条(真实录屏可见)
@@ -718,7 +858,74 @@ class Composer:
                                 radius=2, fill=(205, 205, 205))
         canvas.paste(self.chrome_top, (0, 0))
         canvas.paste(self.chrome_bottom, (0, BOTTOM_CHROME_Y))
+        if self.kb_tops is not None:
+            self._draw_keyboard(canvas, d, float(self.kb_tops[
+                min(int(round(t * FPS)), len(self.kb_tops) - 1)]), t)
         return np.array(canvas)
+
+    # -- 输入法面板 ----------------------------------------------------------
+    _KB_ROWS = (
+        list("qwertyuiop"),
+        list("asdfghjkl"),
+        list("zxcvbnm"),
+    )
+
+    def _draft_at(self, t: float) -> str:
+        text = ""
+        for td, tx in self.drafts:
+            if td <= t:
+                text = tx
+            else:
+                break
+        return text
+
+    def _draw_keyboard(self, canvas: Image.Image, d: ImageDraw.ImageDraw,
+                       top: float, t: float) -> None:
+        """输入法面板(含草稿输入条): 弹起时盖住底部 chrome 与下半屏消息。"""
+        if top >= H - 1:
+            return
+        top_i = int(round(top))
+        # 面板底 + 顶部发丝线
+        d.rectangle([0, top_i, W, H], fill=(244, 245, 247))
+        d.line([(0, top_i), (W, top_i)], fill=(214, 216, 220), width=1)
+        # 草稿输入条(白底圆角, 草稿文字是输入栏内容, 不是聊天消息)
+        d.rounded_rectangle([8, top_i + 8, W - 8, top_i + 46], radius=8,
+                            fill=(255, 255, 255))
+        draft = self._draft_at(t)
+        df = load_font(17)
+        if draft:
+            d.text((18, top_i + 27), draft, font=df, fill=(32, 32, 32), anchor="lm")
+        else:
+            d.text((18, top_i + 27), "", font=df, fill=(170, 170, 170), anchor="lm")
+        # 字母键: 3 行 qwerty, 第 4 行功能键; 键面文字是 OCR 噪声源(单字母/短词)
+        kf = load_font(17)
+        key_top = top_i + 56
+        row_h, gap, side = 50, 8, 5
+        for r, row in enumerate(self._KB_ROWS):
+            n = len(row)
+            kw = (W - 2 * side - (n - 1) * gap) / float(n)
+            inset = 0 if r == 0 else (kw + gap) * (0.5 if r == 1 else 1.4)
+            y0 = key_top + r * row_h
+            for c, ch in enumerate(row):
+                x0 = side + inset + c * (kw + gap)
+                d.rounded_rectangle([x0, y0, x0 + kw, y0 + 42], radius=6,
+                                    fill=(255, 255, 255))
+                d.text((x0 + kw / 2.0, y0 + 21), ch, font=kf,
+                       fill=(70, 72, 78), anchor="mm")
+        # 底行: 符号切换 / 逗号 / 空格 / 句号 / 回车
+        y0 = key_top + 3 * row_h
+        bh = 42
+        d.rounded_rectangle([side, y0, side + 52, y0 + bh], radius=6,
+                            fill=(255, 255, 255))
+        d.text((side + 26, y0 + bh / 2.0), "123", font=load_font(14),
+               fill=(70, 72, 78), anchor="mm")
+        x_sp0 = side + 60
+        x_sp1 = W - side - 60
+        d.rounded_rectangle([x_sp0, y0, x_sp1, y0 + bh], radius=6, fill=(255, 255, 255))
+        d.rounded_rectangle([W - side - 52, y0, W - side, y0 + bh], radius=6,
+                            fill=(120, 170, 255))
+        d.text((W - side - 26, y0 + bh / 2.0), "发送", font=load_font(14),
+               fill=(255, 255, 255), anchor="mm")
 
 
 # ---------------------------------------------------------------------------
@@ -926,6 +1133,9 @@ def write_gt_md(path: Path, video_id: str, msgs: List[Dict], desc: str) -> None:
         elif kind == "redpacket":
             screen = f'¥{m["amount"]} {m.get("status", "")}'
             spoken, form = "-", "redpacket"
+        elif kind == "merged":
+            screen = " / ".join([m.get("title", "")] + m.get("lines", []))
+            spoken, form = "-", "merged"
         else:
             screen, spoken, form = "-", "-", kind
         lines.append("\t".join([
@@ -956,10 +1166,12 @@ def main() -> None:
         doc = Doc(msgs, theme)
         max_off = max(0, doc.height - VIEW_H)
         start_off = 0 if meta["start"] == "top" else max_off
-        segs, plays, total_s, _ = plan_timeline(msgs, doc, script, start_off)
+        segs, plays, total_s, _, kb_segs, drafts = plan_timeline(
+            msgs, doc, script, start_off)
         n_frames = int(round(total_s * FPS))
         offs = simulate_scroll(segs, n_frames, max_off)
-        comp = Composer(doc, theme, plays)
+        kb_tops = simulate_keyboard(kb_segs, n_frames)
+        comp = Composer(doc, theme, plays, kb_tops=kb_tops, drafts=drafts)
 
         if args.preview:
             pdir = Path(args.out) / "preview"
@@ -979,11 +1191,13 @@ def main() -> None:
         for f in range(n_frames):
             t = f / FPS
             o = int(round(offs[f]))
+            # 键盘弹起时可见下沿被抬高(被遮住的消息行不计标签)
+            vis_bottom = min(VIEW_BOTTOM, float(kb_tops[f]) - 4)
             for r in doc.rows:
                 x, y, w, h = r.bbox
                 fy = y - o + VIEW_TOP
                 cy = fy + h / 2.0
-                if not (VIEW_TOP <= cy <= VIEW_BOTTOM):
+                if not (VIEW_TOP <= cy <= vis_bottom):
                     continue
                 records.append({"text": r.text, "kind": r.kind,
                                 "bbox": [int(x), int(fy), int(w), int(h)],
@@ -998,8 +1212,12 @@ def main() -> None:
         for f in range(n_frames):
             o = int(round(offs[f]))
             t = f / FPS
+            vis_bottom = min(VIEW_BOTTOM, float(kb_tops[f]) - 4)
             for b in doc.blocks:
                 if b.y0 + b.h <= o or b.y0 >= o + VIEW_H:
+                    continue
+                # 块中心被键盘遮住的帧不计可见
+                if b.y0 - o + VIEW_TOP + b.h / 2.0 > vis_bottom:
                     continue
                 if b.idx not in first_vis:
                     first_vis[b.idx] = t
@@ -1015,7 +1233,9 @@ def main() -> None:
                 "kind": m["kind"],
                 "screen_text": (m.get("text") or m.get("transcript")
                                 or (f'¥{m["amount"]} {m.get("status", "")}'
-                                    if m["kind"] in ("transfer", "redpacket") else "")),
+                                    if m["kind"] in ("transfer", "redpacket") else "")
+                                or (" / ".join([m.get("title", "")] + m.get("lines", []))
+                                    if m["kind"] == "merged" else "")),
                 "quote_text": m.get("quote", ""),
                 "spoken_text": m.get("spoken", ""),
                 "voice_label": f'{int(round(m["dur"]))}\u2033' if m["kind"] == "voice" else "",
@@ -1051,6 +1271,11 @@ def main() -> None:
                  "off0": round(s[3], 1),
                  "off1": round(s[4], 1) if len(s) > 4 else round(s[3], 1)}
                 for s in segs],
+            "keyboard_segments": [
+                {"t0": round(s[1], 3), "t1": round(s[2], 3),
+                 "top0": round(s[3], 1), "top1": round(s[4], 1)}
+                for s in kb_segs],
+            "drafts": [{"t": round(td, 3), "text": tx} for td, tx in drafts],
             "scroll_curve": [[round(f / FPS, 3), round(float(offs[f]), 1)]
                              for f in range(0, n_frames, max(1, FPS // 2))],
         }
