@@ -36,6 +36,8 @@ _MAX_VGAP = 350         # 截图内允许的最大行垂直间距
 _MIN_ROWS = 6           # 截图簇最少行数
 _MAX_W_RATIO = 0.8      # 簇宽最多占 ROI 宽度的比例
 _MIN_HW_RATIO = 1.15    # 簇高宽比下限(截图高窄特征; 截图底部局部簇实测约1.2)
+_ALIGN_TOL = 12         # 边缘对齐判定容差(px)
+_ALIGN_RATIO = 0.7      # 达到该比例的行共享同一条左/右边缘 → 是消息列而非截图
 _PLACEHOLDER_TEXT = "[图片消息]"
 # 跨帧残片关联: 同一张截图滚动显示多帧, tracker 会把各帧截图行建成
 # first_seen_frame 不同的跟踪行(单帧行数不足 _MIN_ROWS 漏检)。第二阶段把
@@ -78,6 +80,24 @@ def _norm_shot_parts(text: str) -> List[str]:
 def _pos(line: TrackedLine) -> Tuple[int, int, int, int]:
     """排序/几何用 bbox: 优先首次出现位置, 无则回退最新位置"""
     return line.first_bbox or line.bbox
+
+
+def _edge_aligned(positions, idx: int) -> bool:
+    """簇内各行的左(idx=0)/右(idx=2)边缘是否高度对齐。
+
+    同一侧连续发送的消息气泡左右边缘是固定的(全部右对齐或左对齐), 而截图
+    内部是多列排版, 行尾参差不齐。仅靠"右侧窄列 + 高窄"会把一列同侧短消息
+    误判成截图(实测: 右侧连续 8 条 "未回应"/"一切正常" 被折叠成[图片消息])。
+    /
+    Consecutive bubbles on one side share a fixed left/right edge, while text
+    rows inside a screenshot do not. Edge alignment separates the two.
+    """
+    if len(positions) < 3:
+        return False
+    vals = sorted(int(p[idx]) for p in positions)
+    med = vals[len(vals) // 2]
+    hit = sum(1 for v in vals if abs(v - med) <= _ALIGN_TOL)
+    return hit >= _ALIGN_RATIO * len(vals)
 
 
 def detect_screenshot_clusters(lines: List[TrackedLine],
@@ -135,6 +155,9 @@ def detect_screenshot_clusters(lines: List[TrackedLine],
         y2 = max(p[3] for _, p in run)
         w, h = x2 - x1, y2 - y1
         if w <= _MAX_W_RATIO * width and h >= _MIN_HW_RATIO * w:
+            positions = [p for _, p in run]
+            if _edge_aligned(positions, 0) or _edge_aligned(positions, 2):
+                continue        # 同侧消息列, 不是截图
             clusters.append([line for line, _ in run])
 
     # 第二阶段: 跨帧残片关联。截图滚动显示时 tracker 把同一截图行建成

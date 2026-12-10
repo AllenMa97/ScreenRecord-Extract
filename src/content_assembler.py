@@ -18,7 +18,8 @@ from typing import List
 
 from src.bubble_merger import (absorb_wrap_tail_leftovers, classify_side,
                                classify_side_line,
-                               drop_out_of_bubble_lines, drop_system_prompts,
+                               drop_out_of_bubble_lines, drop_outside_content_area,
+                               drop_system_prompts,
                                drop_ui_chrome, merge_wrapped_lines)
 from src.data_types import TrackedLine, TextLine
 from src.llm_client import LlmClient
@@ -45,6 +46,8 @@ class ContentAssembler:
         self._frame_provider = None   # 气泡像素验证用帧提供器
         self._bubble_provider = None  # 气泡框方向提示(None=未启用)
         self._bubble_frame_provider = None  # fid -> [(bbox, side)] 气泡布局
+        self._content_band = None     # 终版内容带 ROI (x, y, w, h)
+        self._roi_origin_provider = None  # fid -> 该帧ROI在整屏中的原点(x, y)
 
     def set_roi_width(self, width: int) -> None:
         """设置ROI宽度(聊天收发定位用)"""
@@ -78,6 +81,19 @@ class ContentAssembler:
         用于剔除"帧内有气泡布局、但自身不在任何气泡内"的居中系统提示。
         """
         self._bubble_frame_provider = provider
+
+    def set_content_band(self, roi_box) -> None:
+        """设置终版内容带 ROI(x, y, w, h), 用于剔除顶部/底部页面 UI 文本。"""
+        self._content_band = (tuple(int(v) for v in roi_box)
+                              if roi_box and len(roi_box) >= 4 else None)
+
+    def set_roi_origin_provider(self, provider) -> None:
+        """设置帧 ROI 原点回调: provider(fid) -> (x, y) 整屏坐标。
+
+        跟踪行 bbox 是裁图当时的 ROI 局部坐标, 预热期 ROI 与终版不同, 需按
+        每帧自己的原点换算后才能与终版内容带比较。
+        """
+        self._roi_origin_provider = provider
 
     def _side_for_line(self, line) -> str:
         # 气泡框(尤其YOLO)比填充色/留白更可靠, 有提示时优先采用
@@ -138,6 +154,19 @@ class ContentAssembler:
                          f"开始组装: {len(self._all_tracked)}跟踪行, "
                          f"{len(self._all_new_lines)}新行, {len(self._gaps)}缺口")
 
+        # 内容带外过滤(最早入口): 预热期 ROI 尚未收敛, 顶部"搜索"/"NEW"等页面
+        # UI 也会被 OCR 成行; 之后 ROI 收紧到消息内容带, 这些行仍留在跟踪结果里。
+        # 按首次出现帧的 ROI 原点换算整屏坐标, 中心落在终版内容带外的直接剔除。
+        # / Drop rows outside the final content band (top nav / bottom input bar).
+        if self._content_band and self._roi_origin_provider is not None:
+            self._all_tracked, band_dropped = drop_outside_content_area(
+                self._all_tracked, self._content_band,
+                self._roi_origin_provider)
+            if band_dropped:
+                self._logger.log("content_assembler", "content_band_filter",
+                                 f"内容带外过滤: 剔除{band_dropped}条顶部/底部"
+                                 f"页面UI文本", extra={"dropped": band_dropped})
+
         # 居中系统提示过滤(气泡合并前, 最早入口): 时间条/撤回提示/"以下为新消息"/
         # "你已添加好友"等居中系统提示不是聊天消息。提前剔除, 避免它们污染后续
         # 气泡合并的收发方向判定与滚动去重(LLM/降级两条组装路径共用本入口)。
@@ -159,7 +188,8 @@ class ContentAssembler:
         # / Drop fixed app furniture (banner/promo/profile cards, input hint)
         # before merging, so it never pollutes side detection or wrap merging.
         self._all_tracked, chrome_dropped = drop_ui_chrome(
-            self._all_tracked, self._frame_provider, self._chat_enabled)
+            self._all_tracked, self._frame_provider, self._chat_enabled,
+            bubble_frame_provider=self._bubble_frame_provider)
         if chrome_dropped:
             self._logger.log("content_assembler", "ui_chrome_filter",
                              f"App界面装饰过滤: 剔除{len(chrome_dropped)}条"
@@ -184,7 +214,8 @@ class ContentAssembler:
         # 合并/时间/归属。几何合并独立于LLM, 两条组装路径统一受益。
         side_fn = self._side_for_line  # noqa: E731
         merged, merged_count = merge_wrapped_lines(
-            self._all_tracked, side_fn, self._frame_provider)
+            self._all_tracked, side_fn, self._frame_provider, self._roi_width,
+            bubble_frame_provider=self._bubble_frame_provider)
         if merged_count:
             self._logger.log("content_assembler", "wrapped_merge",
                              f"气泡内换行合并: {merged_count}处碎片合并为完整消息",
@@ -218,7 +249,10 @@ class ContentAssembler:
                              f"截图过滤: {len(shot_clusters)}个截图簇, "
                              f"{shot_count}行截图文字折叠为[图片消息]",
                              extra={"clusters": len(shot_clusters),
-                                    "rows": shot_count})
+                                    "rows": shot_count,
+                                    "texts": [[(ln.text or "").strip()
+                                               for ln in c]
+                                              for c in shot_clusters]})
 
         # 使用LLM增强(如果启用)或基础组装
         # 诊断: 落盘跟踪行明细(文本/首末时间/观测次数), 供分析"同一消息被重复

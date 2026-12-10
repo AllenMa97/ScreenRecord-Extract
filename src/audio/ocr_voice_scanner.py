@@ -139,7 +139,7 @@ class OcrVoiceScanner:
                     ox, oy = fb_x, fb_y
             else:
                 ox, oy = fb_x, fb_y
-            for l in d.get("lines", []):
+            for l in (d.get("raw_lines") or d.get("lines") or []):
                 cb = l.get("bbox")
                 if not cb or len(cb) != 4:
                     continue

@@ -1,0 +1,657 @@
+{
+  "resolution": [
+    432,
+    960
+  ],
+  "sources": {
+    "a": {
+      "path": "D:\\聊天记录视频\\带音频记录1.mp4",
+      "t": 20.0
+    },
+    "b": {
+      "path": "D:\\聊天记录视频\\自行模拟对话记录2.mp4",
+      "t": 40.0
+    },
+    "c": {
+      "path": "D:\\聊天记录视频\\自行模拟对话记录3.mp4",
+      "t": 20.0
+    }
+  },
+  "geometry": {
+    "top_chrome_h": 99,
+    "bottom_chrome_y": 879,
+    "view_top": 99,
+    "view_bottom": 879,
+    "view_h": 780,
+    "avatar": 44,
+    "avatar_x_recv": 12,
+    "avatar_x_sent": 375,
+    "recv_body_x0": 68,
+    "sent_body_x1": 365,
+    "tail_w": 5,
+    "bubble_radius": 8,
+    "bubble_max_w": 297,
+    "pad_x": 14,
+    "pad_v": 10,
+    "line_h": 23,
+    "font_size": 18,
+    "msg_gap": 13,
+    "sys_pad_top": 22,
+    "sys_pad_bottom": 15,
+    "sys_font_size": 12,
+    "voice_pad": 10,
+    "voice_icon_w": 17,
+    "voice_icon_h": 22,
+    "voice_text_gap": 10
+  },
+  "colors": {
+    "bg": [
+      237,
+      237,
+      237
+    ],
+    "sent": [
+      149,
+      236,
+      105
+    ],
+    "recv": [
+      255,
+      255,
+      255
+    ],
+    "text": [
+      17,
+      17,
+      17
+    ],
+    "sys": [
+      160,
+      160,
+      160
+    ],
+    "quote_bg": [
+      240,
+      240,
+      240
+    ],
+    "quote_text": [
+      120,
+      120,
+      120
+    ],
+    "transfer": [
+      250,
+      157,
+      59
+    ],
+    "redpacket": [
+      250,
+      81,
+      81
+    ],
+    "card_text": [
+      255,
+      255,
+      255
+    ],
+    "unread_dot": [
+      250,
+      81,
+      81
+    ]
+  },
+  "voice_width_anchors": [
+    [
+      1,
+      80
+    ],
+    [
+      2,
+      88
+    ],
+    [
+      3,
+      94
+    ],
+    [
+      4,
+      101
+    ],
+    [
+      5,
+      111
+    ],
+    [
+      6,
+      121
+    ],
+    [
+      7,
+      129
+    ],
+    [
+      10,
+      145
+    ],
+    [
+      14,
+      159
+    ],
+    [
+      15,
+      159
+    ],
+    [
+      20,
+      169
+    ],
+    [
+      30,
+      185
+    ],
+    [
+      60,
+      210
+    ]
+  ],
+  "crops": {
+    "a": {
+      "chrome_top": [
+        0,
+        0,
+        432,
+        99
+      ],
+      "chrome_bottom": [
+        0,
+        879,
+        432,
+        960
+      ],
+      "avatar_recv": [
+        12,
+        162,
+        56,
+        206
+      ],
+      "avatar_sent": [
+        375,
+        334,
+        419,
+        378
+      ],
+      "vicon_sent": [
+        339,
+        344,
+        358,
+        367
+      ],
+      "chip_play": [
+        128,
+        750,
+        200,
+        778
+      ],
+      "chip_speed": [
+        118,
+        806,
+        192,
+        836
+      ]
+    },
+    "b": {
+      "chrome_top": [
+        0,
+        0,
+        432,
+        99
+      ],
+      "chrome_bottom": [
+        0,
+        879,
+        432,
+        960
+      ],
+      "avatar_recv": [
+        12,
+        156,
+        56,
+        200
+      ],
+      "avatar_sent": [
+        375,
+        281,
+        419,
+        325
+      ],
+      "vicon_recv": [
+        75,
+        167,
+        92,
+        189
+      ]
+    },
+    "c": {
+      "chrome_top": [
+        0,
+        0,
+        432,
+        138
+      ],
+      "chrome_bottom": [
+        0,
+        823,
+        432,
+        960
+      ],
+      "avatar_recv": [
+        18,
+        259,
+        66,
+        307
+      ],
+      "avatar_sent": [
+        365,
+        178,
+        413,
+        226
+      ]
+    }
+  },
+  "assets": {
+    "chrome_top_a": {
+      "file": "chrome_top_a.png",
+      "box": [
+        0,
+        0,
+        432,
+        99
+      ],
+      "size": [
+        432,
+        99
+      ]
+    },
+    "chrome_bottom_a": {
+      "file": "chrome_bottom_a.png",
+      "box": [
+        0,
+        879,
+        432,
+        960
+      ],
+      "size": [
+        432,
+        81
+      ]
+    },
+    "avatar_recv_a": {
+      "file": "avatar_recv_a.png",
+      "box": [
+        12,
+        162,
+        56,
+        206
+      ],
+      "size": [
+        44,
+        44
+      ]
+    },
+    "avatar_sent_a": {
+      "file": "avatar_sent_a.png",
+      "box": [
+        375,
+        334,
+        419,
+        378
+      ],
+      "size": [
+        44,
+        44
+      ]
+    },
+    "vicon_sent_a": {
+      "file": "vicon_sent_a.png",
+      "box": [
+        339,
+        344,
+        358,
+        367
+      ],
+      "size": [
+        19,
+        23
+      ]
+    },
+    "chip_play_a": {
+      "file": "chip_play_a.png",
+      "box": [
+        128,
+        750,
+        200,
+        778
+      ],
+      "size": [
+        72,
+        28
+      ]
+    },
+    "chip_speed_a": {
+      "file": "chip_speed_a.png",
+      "box": [
+        118,
+        806,
+        192,
+        836
+      ],
+      "size": [
+        74,
+        30
+      ]
+    },
+    "chrome_top_b": {
+      "file": "chrome_top_b.png",
+      "box": [
+        0,
+        0,
+        432,
+        99
+      ],
+      "size": [
+        432,
+        99
+      ]
+    },
+    "chrome_bottom_b": {
+      "file": "chrome_bottom_b.png",
+      "box": [
+        0,
+        879,
+        432,
+        960
+      ],
+      "size": [
+        432,
+        81
+      ]
+    },
+    "avatar_recv_b": {
+      "file": "avatar_recv_b.png",
+      "box": [
+        12,
+        156,
+        56,
+        200
+      ],
+      "size": [
+        44,
+        44
+      ]
+    },
+    "avatar_sent_b": {
+      "file": "avatar_sent_b.png",
+      "box": [
+        375,
+        281,
+        419,
+        325
+      ],
+      "size": [
+        44,
+        44
+      ]
+    },
+    "vicon_recv_b": {
+      "file": "vicon_recv_b.png",
+      "box": [
+        75,
+        167,
+        92,
+        189
+      ],
+      "size": [
+        17,
+        22
+      ]
+    },
+    "chrome_top_c": {
+      "file": "chrome_top_c.png",
+      "box": [
+        0,
+        0,
+        432,
+        138
+      ],
+      "size": [
+        432,
+        138
+      ]
+    },
+    "chrome_bottom_c": {
+      "file": "chrome_bottom_c.png",
+      "box": [
+        0,
+        823,
+        432,
+        960
+      ],
+      "size": [
+        432,
+        137
+      ]
+    },
+    "avatar_recv_c": {
+      "file": "avatar_recv_c.png",
+      "box": [
+        18,
+        259,
+        66,
+        307
+      ],
+      "size": [
+        48,
+        48
+      ]
+    },
+    "avatar_sent_c": {
+      "file": "avatar_sent_c.png",
+      "box": [
+        365,
+        178,
+        413,
+        226
+      ],
+      "size": [
+        48,
+        48
+      ]
+    },
+    "wallpaper_c": {
+      "file": "wallpaper_c.png",
+      "box": [
+        0,
+        138,
+        432,
+        823
+      ],
+      "size": [
+        432,
+        685
+      ]
+    }
+  },
+  "themes": {
+    "c": {
+      "geometry": {
+        "top_chrome_h": 138,
+        "bottom_chrome_y": 823,
+        "view_top": 138,
+        "view_bottom": 823,
+        "view_h": 685,
+        "avatar": 48,
+        "avatar_x_recv": 18,
+        "avatar_x_sent": 365,
+        "avatar_y_off": 2,
+        "avatar_radius": 8,
+        "min_block_h": 52,
+        "msg_gap": 29,
+        "recv_body_x0": 85,
+        "sent_body_x1": 347,
+        "tail_w": 0,
+        "bubble_radius": 14,
+        "bubble_max_w": 258,
+        "bubble_min_h_recv": 48,
+        "bubble_min_h_sent": 50,
+        "pad_x": 14,
+        "pad_v": 10,
+        "line_h": 26,
+        "font_size": 18,
+        "sys_pad_top": 12,
+        "sys_pad_bottom": 10,
+        "sys_font_size": 13,
+        "dot_dx": 8,
+        "dot_dy": 3,
+        "dot_r": 4,
+        "voice_pad": 22,
+        "voice_icon_w": 60,
+        "voice_icon_h": 17,
+        "voice_text_gap": 17
+      },
+      "colors": {
+        "bg": [
+          150,
+          130,
+          122
+        ],
+        "sent": [
+          180,
+          76,
+          255
+        ],
+        "sent_grad_left": [
+          206,
+          93,
+          254
+        ],
+        "sent_grad_right": [
+          152,
+          56,
+          255
+        ],
+        "sent_grad_l_w": 30,
+        "sent_grad_r_w": 35,
+        "recv": [
+          255,
+          255,
+          255
+        ],
+        "text": [
+          51,
+          51,
+          51
+        ],
+        "sent_text": [
+          255,
+          255,
+          255
+        ],
+        "sys": [
+          255,
+          255,
+          255
+        ],
+        "quote_bg": [
+          240,
+          240,
+          240
+        ],
+        "quote_text": [
+          120,
+          120,
+          120
+        ],
+        "transfer": [
+          250,
+          157,
+          59
+        ],
+        "redpacket": [
+          250,
+          81,
+          81
+        ],
+        "card_text": [
+          255,
+          255,
+          255
+        ],
+        "unread_dot": [
+          253,
+          48,
+          85
+        ],
+        "wave_recv": [
+          51,
+          51,
+          51
+        ],
+        "wave_sent": [
+          255,
+          255,
+          255
+        ]
+      },
+      "voice_style": "wave",
+      "voice": {
+        "bar_heights": [
+          5,
+          12,
+          17,
+          16,
+          12,
+          6,
+          8,
+          5,
+          12,
+          5,
+          3,
+          2
+        ],
+        "bar_dx": [
+          0,
+          6,
+          11,
+          16,
+          22,
+          27,
+          32,
+          38,
+          43,
+          48,
+          54,
+          59
+        ],
+        "bar_w": 2,
+        "wave_dx_recv": 23,
+        "wave_dx_sent": 52,
+        "label_pad_recv": 22,
+        "label_pad_sent": 19,
+        "label_font": 18
+      },
+      "voice_width_anchors": [
+        [
+          1,
+          139
+        ],
+        [
+          60,
+          139
+        ]
+      ],
+      "wallpaper": "wallpaper_c.png",
+      "note": "紫色气泡 App: 顶部反诈横幅 + 底部 4 图标 Tab 栏 + 固定模糊照片壁纸; 语音气泡=12 根波形条+时长, 气泡宽度与时长无关"
+    }
+  }
+}

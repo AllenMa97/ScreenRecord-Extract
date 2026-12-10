@@ -109,6 +109,7 @@ _UI_STRIP_RATIO = 0.08        # 顶部UI条带占ROI高度比例
 _UI_STRIP_MIN_PX = 120        # 顶部UI条带最小高度(px)
 _UI_STRIP_CENTER_TOL = 0.05   # 条带内"居中"判定容差(ROI宽度比例)
 _UI_SHORT_LEN = 6             # 条带内视为界面元素的短文本上限
+_SHORT_CN_LEN = 6             # 短中文行上限(置信度门限放宽到 short_confidence)
 _DATE_DIVIDER_RE = re.compile(
     r"^(?:[0-9一二三四五六七八九十]{1,4}年)?"
     r"[0-9一二三四五六七八九十]{1,3}月[0-9一二三四五六七八九十]{0,3}日?$"
@@ -129,16 +130,25 @@ _TRAILING_STAMP_RE = re.compile(r"\d{1,2}:\d{2}(?:\.\d+)?\s*√?\s*$")
 # 一串"数字 + 引号/括号"的伪文本。它是界面标记(气泡元信息)而非消息正文。
 # 判据: 不含汉字/字母, 含数字, 且全部字符都落在数字/引号/括号集合内。
 # Voice-bubble duration badge ("5\" ((" / "18\" (" ...): UI metadata, not content.
-_VOICE_BADGE_CHARS = set("0123456789\"'’‘“”″°()（）[]【】{}<> \t")
+_VOICE_BADGE_CHARS = set("0123456789.\"'’‘“”″°()（）[]【】{}<> \t")
 # 长按菜单 / 气泡操作按钮文案: 界面元素, 不属于消息。
 # ALWAYS: 只会出现在菜单里的文案, 直接丢弃;
 # AMBIGUOUS: 可能与真实消息同形(如单独一条"删除"), 仅当同一帧出现 >=2 个
 # 不同文案时才判定为菜单簇一并丢弃, 避免误杀正文。
 # Long-press menu / bubble-action labels: UI chrome, not messages.
 _UI_LABEL_ALWAYS = frozenset({"转文字", "听筒播放", "背景播放", "连续朗读",
-                              "倍速播放"})
+                              "倍速播放", "继续播放"})
 _UI_LABEL_AMBIGUOUS = frozenset({"收藏", "删除", "多选", "引用", "提醒",
                                  "复制", "转发", "翻译", "搜一搜", "朗读"})
+# 转账/红包卡片的固定文案: 它们长在卡片里(卡片由 UI 绘制, 不是聊天消息), OCR 会把
+# 卡片拆成"金额/状态/落款"多行, 直接输出就是多条假消息(实测 v3: 已收款 / 微信转账 /
+# 恭喜发财，大吉大利￥88.00)。这些字符串作为**独立消息**出现时几乎必然是卡片。
+# Transfer / red-packet card labels: fixed UI copy inside a card, not chat messages.
+_CARD_LABEL_ALWAYS = frozenset({"已收款", "微信转账", "已转账", "待收款",
+                                "待你收款", "已被接收", "微信红包", "已退还"})
+_CARD_TEXT_RE = re.compile(
+    r"恭喜发财[，,、\s]*大吉大利\s*[¥￥]?\s*\d+(?:\.\d{1,2})?"   # 红包封面文案
+    r"|[¥￥]\s*\d+(?:\.\d{1,2})?\s*(?:已收款|已转账|待收款)$")
 # 撤回提示条(如"你撤回了一条消息"/"对方撤回了一条消息"): 系统通知, 不是消息
 _RECALL_NOTICE_RE = re.compile(r"^.{0,6}撤回了一条消息$")
 # 系统弹窗/通知(如'电量剩余20%是否开启"省电模式"?'): 手机系统 UI 覆盖层, 不是聊天
@@ -157,6 +167,48 @@ def _is_voice_badge(t: str) -> bool:
     """语音气泡时长标签判据 / voice-bubble duration badge test"""
     return (any(ch.isdigit() for ch in t)
             and all(ch in _VOICE_BADGE_CHARS for ch in t))
+
+
+# 组装后的输出行前缀("- +52s [语音] [收] ：" / "- 18:57 [收] ："), 剥离后才是正文
+_OUT_LINE_PREFIX_RE = re.compile(
+    r"^-\s*(?:(?:\+\d+s?)|(?:\d{1,2}:\d{2}(?::\d{2})?))?"
+    r"\s*(?:\[[^\]]*\]\s*)*[:：]?\s*")
+# 组装器会给极短行加引号(“行”/“好”), 判界面文案前要去掉这层引号
+_GUARD_QUOTES = "\"'“”‘’「」"
+
+
+def _filter_chrome_lines(sections: List[dict]) -> int:
+    """组装后的**最后一道**界面文案过滤, 返回删除的行数。
+
+    为什么还需要 / Why a final pass:
+      `_clean_ocr_lines` 作用在 OCR 原始行上, 但组装/LLM 合并会把**多行拼回一行**
+      (实测红包卡片被拼成"恭喜发财，大吉大利￥88.00")、也会把极短行加上引号,
+      拼出的整行绕过了行级清洗, 变成一条假消息。这里对最终正文再判一次:
+      语音时长标签残片、转账/红包卡片固定文案、撤回提示条 —— 都是确定的界面元素,
+      删掉不会损失聊天内容。
+    """
+    if not sections:
+        return 0
+    dropped = 0
+    for sec in sections:
+        content = sec.get("content", "") or ""
+        if not content.strip():
+            continue
+        kept = []
+        for raw in content.split("\n"):
+            if not raw.strip():
+                continue
+            body = _OUT_LINE_PREFIX_RE.sub("", raw.strip())
+            body = body.strip().strip(_GUARD_QUOTES).strip()
+            if (_is_voice_badge(body)
+                    or body in _CARD_LABEL_ALWAYS
+                    or _CARD_TEXT_RE.search(body)
+                    or _RECALL_NOTICE_RE.fullmatch(body)):
+                dropped += 1
+                continue
+            kept.append(raw)
+        sec["content"] = "\n".join(kept)
+    return dropped
 
 
 class ExtractionPipeline:
@@ -202,6 +254,13 @@ class ExtractionPipeline:
 
         # 初始化各模块
         self._roi_manager = RoiManager(config.roi, self._logger)
+        # ROI 整片预扫描(见 _prescan_roi): 预热期常整屏静止, 只靠预热帧定不出视口
+        self._roi_prescan_enabled: bool = bool(config.roi.get("prescan", True))
+        self._roi_prescan_interval: float = float(
+            config.roi.get("prescan_interval_s", 0.25))
+        self._roi_prescan_max_frames: int = int(
+            config.roi.get("prescan_max_frames", 480))
+        self._roi_prescanned: bool = False
         self._blur_detector = BlurDetector(config.blur, self._logger)
         self._visual_dedup = VisualDedup(config.visual_dedup, self._logger)
         self._ocr_client = OcrClient(config.ocr, self._logger)
@@ -239,6 +298,9 @@ class ExtractionPipeline:
         # Per-line OCR confidence floor: real chat text scores >=0.95 while waveform
         # icons / half-scrolled lines score far lower; drop them before tracking.
         self._ocr_min_conf: float = float(config.ocr.get("min_confidence", 0.85))
+        # 短中文行(<=_SHORT_CN_LEN 字)的置信度门限: 极短文本的识别分数天然偏低,
+        # 与长行同一门限会整条丢掉真实短回复(实测"在吗"0.78 / "记下了"0.84)。
+        self._ocr_short_conf: float = float(config.ocr.get("short_confidence", 0.60))
         self._text_tracker = MessageBubbleTracker(config.text_tracker, self._logger)
         self._state_machine = StateMachine(config.state_machine, self._logger)
         self._semantic_dedup = SemanticDedup(config.llm, self._logger)
@@ -493,6 +555,13 @@ class ExtractionPipeline:
         first_frame = self._sampler.peek_first_frame()
         if first_frame is not None:
             roi_box = self._roi_manager.detect_roi(first_frame)
+            # ROI 预扫描: 预热期(开头几十帧)常常整屏静止, 行活动率全 0 → 自适应
+            # 必然失败并退回固定 margin(实测 432x960 微信真实视口 99~879, margin
+            # 给的是 60~840: 顶部标题栏被 OCR 成正文、底部最后几条消息被切掉)。
+            # 这里在正式处理前先**整片低帧率扫一遍**累计行活动率, 让"哪些行会
+            # 随滚动变化"用全片证据判定, 再定稿 ROI。
+            if self._roi_prescan_enabled:
+                roi_box = self._prescan_roi(video_path, roi_box)
             self._sampler.set_roi_box(roi_box)
             self._text_tracker.set_roi_dimensions(roi_box[3], roi_box[2])
             self._assembler.set_roi_width(roi_box[2])
@@ -566,6 +635,11 @@ class ExtractionPipeline:
         # 气泡框提示: 原像素/几何判定不足时, 用检测到的气泡归属补方向
         self._assembler.set_bubble_provider(self._bubble_side_hint)
         self._assembler.set_bubble_frame_provider(self._frame_bubble_hints)
+        # 终版内容带: 预热期 ROI 偏高, 顶部"搜索"/"NEW"等页面 UI 会被 OCR 成
+        # 文本行; 用终版 ROI 按每帧自身原点换算后剔除内容带外的行。
+        if getattr(self._roi_manager, "roi_box", None):
+            self._assembler.set_content_band(self._roi_manager.roi_box)
+            self._assembler.set_roi_origin_provider(self._roi_origin)
         result = self._assembler.assemble()
 
         # 语义时间线(纯规则): 页面切分 + 非聊天页高光, 独立于正文输出
@@ -794,6 +868,7 @@ class ExtractionPipeline:
             # 把首条滞后 10s 以上(见 v3_realui vs v3_synth 的首事件时间差)。
             # 降到 0.45 留冗余, 同时保留低置信度 UI chrome 的抑制能力。
             voice_threshold=self._safe_float(cfg, "bubble_threshold", 0.45),
+            min_bubble_ms=int(self._safe_float(cfg, "min_bubble_ms", 150)),
             sample_interval_s=self._safe_float(
                 cfg, "bubble_sample_interval_s", 0.2),
             element_detector=element_detector,
@@ -866,6 +941,7 @@ class ExtractionPipeline:
             # 把首条滞后 10s 以上(见 v3_realui vs v3_synth 的首事件时间差)。
             # 降到 0.45 留冗余, 同时保留低置信度 UI chrome 的抑制能力。
             voice_threshold=self._safe_float(cfg, "bubble_threshold", 0.45),
+            min_bubble_ms=int(self._safe_float(cfg, "min_bubble_ms", 150)),
             sample_interval_s=self._safe_float(
                 cfg, "bubble_sample_interval_s", 0.2),
             element_detector=element_detector,
@@ -989,6 +1065,9 @@ class ExtractionPipeline:
                       encoding="utf-8") as f:
                 json.dump([{
                     "t": ev.timestamp,
+                    "end": ev.end_time,
+                    "audio_duration": getattr(ev, "audio_duration", None),
+                    "obs": list(getattr(ev, "obs_times", ()) or ()),
                     # x 必须落盘: 正文质量门的 `_center_within` 同时判 x/y, 只看
                     # y/w/h 无法复现"框住了正文却没被剔除"的判定(横向不匹配)。
                     "x": ev.box[0] if getattr(ev, "box", None) else None,
@@ -1025,6 +1104,7 @@ class ExtractionPipeline:
                            "frame_times": [t for t, _ in ocr_frames],
                            "visual": visual_lines},
                           f, ensure_ascii=False, indent=1)
+        _filter_chrome_lines(result.get("sections") or [])
         merge_into_result(
             result, transcript, self._audio_events,
             max_match_gap_s=self._safe_float(self._audio_cfg, "match_gap_s", 1.5),
@@ -1034,6 +1114,55 @@ class ExtractionPipeline:
             scroll_curve=scroll_curve,
             order_bubbles=order_bubbles,
         )
+
+    def _prescan_roi(self, video_path: str,
+                     margin_box: Tuple[int, int, int, int]
+                     ) -> Tuple[int, int, int, int]:
+        """整片低帧率预扫描, 累计行活动率后定稿 ROI(见 run() 中的说明)。
+
+        只做解码 + 160 宽灰度行差分, 不触发 OCR/检测, 代价远低于正式处理;
+        帧数上限 `roi_prescan_max_frames` 防止长视频拖慢启动(超出则自动放稀)。
+        返回定稿后的 ROI 框; 预扫描不可用时返回传入的 margin 基准框。
+        """
+        import cv2 as _cv2
+
+        cap = _cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            self._logger.log("pipeline", "warning",
+                             f"ROI预扫描无法打开视频, 沿用首帧ROI: {margin_box}")
+            return margin_box
+        try:
+            fps = float(cap.get(_cv2.CAP_PROP_FPS) or 0.0)
+            total = int(cap.get(_cv2.CAP_PROP_FRAME_COUNT) or 0)
+            if fps <= 0 or total <= 0:
+                self._logger.log("pipeline", "warning",
+                                 "ROI预扫描拿不到fps/总帧数, 沿用首帧ROI")
+                return margin_box
+            step_s = max(self._roi_prescan_interval, 1.0 / fps)
+            step = max(1, int(round(step_s * fps)))
+            if total // step > self._roi_prescan_max_frames:
+                step = max(1, total // self._roi_prescan_max_frames)
+            idx = 0
+            fed = 0
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                if idx % step == 0:
+                    self._roi_manager.feed_frame(frame)
+                    fed += 1
+                idx += 1
+        finally:
+            cap.release()
+        if fed < 12:
+            self._logger.log("pipeline", "warning",
+                             f"ROI预扫描帧数不足({fed}), 沿用首帧ROI")
+            return margin_box
+        box = self._roi_manager.finalize()
+        self._roi_prescanned = True
+        self._logger.log("pipeline", "roi_prescan",
+                         f"ROI预扫描完成({fed}帧): {margin_box} -> {box}")
+        return box
 
     def _init_frames_dir(self, video_path: str) -> None:
         """初始化抽帧保存目录"""
@@ -1466,7 +1595,8 @@ class ExtractionPipeline:
                          scene_texts: Optional[List[str]] = None,
                          bubbles: Optional[List] = None,
                          events: Optional[List[str]] = None,
-                         chat: Optional[bool] = None) -> None:
+                         chat: Optional[bool] = None,
+                         raw_lines: Optional[List[TextLine]] = None) -> None:
         """增量写OCR结果到缓存
 
         mock模式为测试模式, 合成行(mock_line_xxx)绝不写入缓存, 否则会污染
@@ -1504,6 +1634,16 @@ class ExtractionPipeline:
                     "timestamp": round(t.timestamp, 3),
                 } for t in lines],
             }
+            # 原始OCR观测(未经正文清洗): 语音气泡质量门靠它判断"框里有没有正文/
+            # 时长标签"。清洗会丢掉时长标签与低置信短行, 只看清洗后的 lines 会让
+            # "短文本气泡被误判成语音气泡"完全无法被发现(实测 v1 的"在吗")。
+            if raw_lines is not None:
+                item["raw_lines"] = [{
+                    "text": t.text,
+                    "bbox": list(t.bbox),
+                    "confidence": round(t.confidence, 4),
+                    "timestamp": round(t.timestamp, 3),
+                } for t in raw_lines]
             if scene_texts:
                 item["scene"] = scene_texts
             if bubbles:
@@ -2525,6 +2665,9 @@ class ExtractionPipeline:
             # 长按菜单/操作按钮文案 + 撤回提示条: 界面元素/系统通知, 丢弃
             if t in _UI_LABEL_ALWAYS:
                 continue
+            # 转账/红包卡片固定文案: 卡片不是聊天消息(见 _CARD_LABEL_ALWAYS)
+            if t in _CARD_LABEL_ALWAYS or _CARD_TEXT_RE.search(t):
+                continue
             if menu_cluster and t in _UI_LABEL_AMBIGUOUS:
                 continue
             if _RECALL_NOTICE_RE.fullmatch(t):
@@ -2562,7 +2705,11 @@ class ExtractionPipeline:
                     # 消息气泡必贴左/右缘, 条带内既不贴左也不贴右的必是界面
                     # 元素(消息若出现在条带内, 其首次位置在下方已建跟踪, 此处
                     # 仅影响滚动帧投票, 不影响内容召回)。
-                    if (not (x1 <= 0.15 * w or x2 >= 0.85 * w)
+                    # "贴缘"按**气泡**而非墨迹取: 收侧气泡本体左沿≈68px、墨迹再往右
+                    # 14px, 极短消息("在吗"墨迹 x=81~120)用 0.15w(65px)判不出贴左缘,
+                    # 会被当成标题栏文案丢掉(实测 v1 "在吗"因此缺失)。放宽到 0.25w/0.75w
+                    # 仍能排除居中的标题/在线状态/日期分隔条。
+                    if (not (x1 <= 0.25 * w or x2 >= 0.75 * w)
                             and (len(t) <= _UI_SHORT_LEN
                                  or has_marker or is_centered)):
                         continue
@@ -2578,17 +2725,25 @@ class ExtractionPipeline:
             # 纯符号/标点
             if re.fullmatch(r"[\W_]+", t):
                 continue
-            # 单字符残片
+            # 单字符残片: 非汉字(数字/符号/假名)一律丢弃; 单个汉字是合法短回复
+            # ("好"/"行"/"能"), 交由下游用气泡方向+置信度复核, 这里不再一刀切。
             if len(t) <= 1:
-                continue
+                if not re.search(r"[\u4e00-\u9fff]", t):
+                    continue
             # 无中文的短残片(如"55")
             if not re.search(r"[\u4e00-\u9fff]", t) and len(t) <= 2:
                 continue
             # 纯时间/数字残片(如"23:"), 非完整时间戳
             if re.fullmatch(r"[\d:：.\-]+", t):
                 continue
-            # 低置信度乱码: 统一最低置信度兜底(见 _ocr_min_conf)
-            if ln.confidence < self._ocr_min_conf:
+            # 低置信度乱码: 长行用统一最低置信度兜底(见 _ocr_min_conf);
+            # 短中文行(<=_SHORT_CN_LEN 字)的识别置信度天然偏低(PP-OCR 对极短文本
+            # 的分数明显低于长句, 实测真实短消息"在吗"0.78 / "记下了"0.84), 用同一
+            # 门限会把真实短消息整条丢掉, 故短中文行放宽到 _ocr_short_conf。
+            is_short_cn = (len(t) <= _SHORT_CN_LEN
+                           and bool(re.search(r"[\u4e00-\u9fff]", t)))
+            floor = self._ocr_short_conf if is_short_cn else self._ocr_min_conf
+            if ln.confidence < floor:
                 continue
             if scroll_frame:
                 # 滚动帧: 残影识别置信度更低, 用更高阈值
@@ -2677,6 +2832,7 @@ class ExtractionPipeline:
                 fid, ts, ocr_lines, scroll_frame, ocr_failed, "非聊天界面",
                 events=events)
             return
+        raw_ocr_lines = list(ocr_lines)
         ocr_lines = self._clean_ocr_lines(
             ocr_lines, scroll_frame=scroll_frame, roi_w=roi_w, roi_h=roi_h)
         if not ocr_failed:
@@ -2726,7 +2882,8 @@ class ExtractionPipeline:
                      for b in bubbles if b.side in ("收", "发")]
             if fid not in self._ocr_cache:
                 self._write_ocr_cache(fid, ts, ocr_lines, bubbles=hints,
-                                      events=events, chat=True)
+                                      events=events, chat=True,
+                                      raw_lines=raw_ocr_lines)
                 self._ocr_cache[fid] = list(ocr_lines)
 
             # 内容指纹缓存: 该帧内容入缓存, 供后续同内容帧复用OCR结果
@@ -2880,8 +3037,9 @@ class ExtractionPipeline:
         )
         # 自适应ROI: 由预热活动数据求解内容区, 与首帧margin基准不同时更新
         # 下游视口(采样器裁剪/文本跟踪/组装宽度)。
+        # 已由整片预扫描定稿时不再重算(预扫描用的是全片证据, 更可靠)。
         old_roi = self._roi_manager.roi_box
-        new_roi = self._roi_manager.finalize()
+        new_roi = old_roi if self._roi_prescanned else self._roi_manager.finalize()
         if new_roi != old_roi:
             self._sampler.set_roi_box(new_roi)
             self._text_tracker.set_roi_dimensions(new_roi[3], new_roi[2])

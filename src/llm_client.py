@@ -31,8 +31,11 @@ _ED_TRUNC = 200
 # 短回复(≤2字)气泡的最小尺寸(px)。聊天里的真实短回复(是的/可以/好的/我在)
 # 高度约47-59px、宽度约85-179px; App界面里的微型标签/表头(品品28x27、
 # 时间33x24、内容54x27、结果32x22)则远小于此, 用尺寸将其挡在正文外。
-_SHORT_BUBBLE_MIN_H = 35
-_SHORT_BUBBLE_MIN_W = 55
+_SHORT_BUBBLE_MIN_H = 12
+_SHORT_BUBBLE_MIN_W = 14
+# 单观测短回复(1~2字)的置信度门限: 极短文本识别分数天然偏低, 0.80 会把"在吗"
+# (实测 0.78)这类真实短消息整条丢掉。
+_SHORT_LINE_MIN_CONF = 0.60
 
 # 界面装饰过滤(降级组装兜底, 与pipeline._clean_ocr_lines口径一致):
 # 日期分隔条(如"五月4"/"2026年8月20日"/"08-20")与在线状态是聊天界面的
@@ -759,12 +762,14 @@ class LlmClient:
             obs = line.observation_count()
             if obs <= 1:
                 if len(text) <= 2:
-                    if (line.confidence >= 0.80
+                    # 短回复: 1~2 字的识别置信度天然偏低(实测"在吗"0.78), 且 OCR
+                    # 框只包住墨迹(单字约 18x18), 尺寸门限必须按墨迹而非气泡取。
+                    if (line.confidence >= _SHORT_LINE_MIN_CONF
                             and self._classify_side(line)
                             and _is_short_bubble(_pos(line))):
                         return True
                     return False
-                if line.confidence < 0.70:
+                if line.confidence < _SHORT_LINE_MIN_CONF:
                     return False
                 # 候选 = 高度相似(无损剪枝) + 包含/被包含(全量扫描, 与旧逻辑一致)
                 cands = seen_index.similar_candidates(text, 0.90)

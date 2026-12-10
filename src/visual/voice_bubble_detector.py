@@ -115,6 +115,14 @@ BG_ROW_TOL = 24             # 行背景偏离全局背景的容差, 超则退回
 
 VOICE_THRESHOLD = 0.58      # voice_score >= 0.58 判定为语音气泡(波形)
 TEXT_MAX_SCORE = 0.50       # 文本气泡 voice_score 应 < 0.5
+
+# 空面板反证 / blank-panel veto: 真语音气泡内部一定有波形图标或时长标注(墨水);
+# 白底聊天界面里, 相邻消息之间的**空白白带**会被背景自适应掩码切成一个
+# 325x72 的"气泡", 墨水全在边框、内部 0 墨水, 却因边框竖条拿到 0.73 的
+# voice_score(实测无任何语音的视频凭空产生语音事件)。裁掉四边后内部必须有墨水。
+INNER_MARGIN_RATIO = 0.125       # 四边各裁掉框宽/高的该比例再检测内部墨水
+MIN_INNER_INK_RATIO = 0.005      # 内部墨水面积下限(占内部面积)
+MIN_INNER_INK_PX = 12            # 内部墨水像素数绝对下限(小框兜底)
 # --------------------------------------------------------------------------
 
 
@@ -376,6 +384,15 @@ def _collect_from_mask(
         box_small = small[y : y + h, x : x + w]
         ink = _ink_mask(box_small)
         vs = _voice_score(ink)
+        # 空白面板反证: 内部(裁掉四边)必须存在墨水(波形图标/时长标注), 否则只是
+        # 两块消息之间的空白背景带, 不是语音气泡。见 INNER_MARGIN_RATIO 注释。
+        my = max(1, int(round(h * INNER_MARGIN_RATIO)))
+        mx = max(1, int(round(w * INNER_MARGIN_RATIO)))
+        inner = box_small[my : h - my, mx : w - mx]
+        inner_ink = int((_ink_mask(inner) > 0).sum()) if inner.size else 0
+        if (inner_ink < MIN_INNER_INK_PX
+                or inner_ink < MIN_INNER_INK_RATIO * inner.size):
+            continue
         cx = x + w / 2.0
         side = _resolve_side(cx, mid_x, dead_zone, color_key) if fill > 0.4 else ""
         # 颜色与位置一致时给置信度加分(仅加分, 不惩罚; 颜色不再是必要条件)

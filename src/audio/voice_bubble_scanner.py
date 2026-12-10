@@ -49,6 +49,11 @@ SCROLL_SHIFT_MIN_VOTES = 3     # 全局平移估计: 最少票数, 不足则视�
 SAME_FRAME_EPS_S = 1e-6
 SAME_FRAME_IOU_MERGE = 0.5     # 例外: 同帧且框几乎重合 → 同一气泡的重复框
 
+# 形状反证 / shape veto: 语音气泡必然是"宽 >= 高"的圆角块。实测右侧滚动条
+# 145x350 的 voice_score 可达 0.66, 会在**没有任何人声**的视频里凭空生成一条
+# 语音事件; 竖长条一律不是语音气泡。
+VOICE_MAX_TALL_RATIO = 1.2
+
 # "屏幕静止"判定: 相邻采样帧做相位相关(图像侧帧级纵向运动), 位移≈0 且响应足够
 # 高 → 该帧为静止帧。只有静止帧上的气泡 y 才与滚动偏移曲线共基准; 滚动途中的
 # 观测会与曲线错位一整步滚动量(实测单步可达 300px)。
@@ -159,7 +164,22 @@ class VoiceBubbleScanner:
         events = sorted(self._events, key=lambda e: e.timestamp)
         self._events = []
         self._started = False
-        return self._dedup_events(events, merge_window_s=self._merge_window_s)
+        return self._finalize_events(events)
+
+    def _finalize_events(self, events: List[VoiceEvent]) -> List[VoiceEvent]:
+        """去重 + 最短存续过滤。
+
+        `min_bubble_ms`: 只被单帧采样到的候选(存续 0ms)是滚动/背景分割的瞬时
+        伪影(实测白底聊天界面两块消息之间的空白带会被切成"语音气泡"), 真人
+        语音气泡在静止或慢滚动时至少被连续 2 帧采到(0.2s)。默认 0 保持旧行为,
+        由 pipeline 传入实际阈值。
+        """
+        events = self._dedup_events(events, merge_window_s=self._merge_window_s)
+        min_ms = max(0.0, float(self._min_bubble_ms))
+        if min_ms > 0:
+            events = [e for e in events
+                      if (e.last_timestamp - e.timestamp) * 1000.0 >= min_ms]
+        return events
 
     def scan(self, video_path: str, progress=None,
              cancel_event=None) -> List[VoiceEvent]:
@@ -303,6 +323,8 @@ class VoiceBubbleScanner:
         cands = []
         for b in bubbles:
             if b.voice_score < self._voice_threshold:
+                continue
+            if b.h > b.w * VOICE_MAX_TALL_RATIO:
                 continue
             if is_static:
                 # 静止帧的原始观测(不参与跨帧身份合并): 只保留**完整可见**的框,
@@ -794,6 +816,45 @@ def drop_text_bubbles(vision_events: List[VoiceEvent],
     dur = list(duration_hits or [])
     kept: List[VoiceEvent] = []
     dropped = 0
+
+    def _probe_is_text(gate_box, anchor_t: float,
+                       pad: float, has_label_hint: bool = False) -> bool:
+        """判"这只观测框里是不是正文": 时间窗口 + 位置/覆盖度(见模块 docstring)。"""
+        ax, _, aw, ah = gate_box
+        t0, t1 = anchor_t - pad, anchor_t + pad
+        gate_geo = _geo(gate_box, anchor_t)
+        lo = bisect.bisect_left(ts_sorted, t0)
+        has_label = has_label_hint or any(
+            (d.side == ev.side or not d.side)
+            and t0 <= d.timestamp <= t1
+            and getattr(d, "box", None)
+            and _center_within(_geo(d.box, d.timestamp), gate_geo)
+            for d in dur)
+        max_cover = 0.0
+        for j in range(lo, len(text_hits)):
+            h = text_hits[j]
+            if h.timestamp > t1:
+                break
+            if not (h.text or "").strip():
+                continue
+            h_geo = _geo(h.box, h.timestamp)
+            ty = h_geo[1] + h_geo[3] / 2.0
+            hx1, hx2 = h_geo[0], h_geo[0] + h_geo[2]
+            hov = max(0.0, min(hx2, gate_geo[0] + aw)
+                      - max(hx1, gate_geo[0])) / max(1.0, aw)
+            if (gate_geo[1] <= ty <= gate_geo[1] + ah
+                    and hov >= 0.5 and not has_label):
+                return True
+            if h.side and h.side != ev.side:
+                continue
+            if not _center_within(h_geo, gate_geo):
+                continue
+            inter = _overlap_area(gate_geo, h_geo)
+            if inter / max(1.0, h.box[2] * h.box[3]) >= contain:
+                return True
+            max_cover = max(max_cover, inter / max(1.0, aw * ah))
+        return (not has_label) and max_cover >= cover
+
     for ev in vision_events:
         if not getattr(ev, "box", None) or ev.side not in ("发", "收"):
             kept.append(ev)
@@ -802,48 +863,17 @@ def drop_text_bubbles(vision_events: List[VoiceEvent],
         # 同时刻 OCR 正文行不共基准(实测差 100+ px), 会把隔壁行的正文当成"框内正文"
         # 而误杀真语音气泡。静止帧的框才与该帧正文行同基准。
         gate_box = getattr(ev, "stable_box", None) or ev.box
-        ax, _, aw, ah = gate_box
         anchor_t = getattr(ev, "stable_timestamp", None)
         if anchor_t is None:
             anchor_t = ev.timestamp
-            end = ev.end_time if ev.end_time is not None else ev.timestamp
-            t0, t1 = ev.timestamp - pad_s, max(end, ev.timestamp) + pad_s
-        else:
-            # 静止观测时刻的正文行才与 gate_box 同基准; 生命周期窗口常横跨滚动期,
-            # 其中途的正文行位置多变, 会引入错位证据。
-            t0, t1 = anchor_t - pad_s, anchor_t + pad_s
-        # 候选框的文档坐标(顶边); `cluster_static_observations` 构造 stable_box 时
-        # 保证 doc == stable_box.y + offset(stable_timestamp), 故可直接反算。
-        gate_geo = _geo(gate_box, anchor_t)
-        lo = bisect.bisect_left(ts_sorted, t0)
-        is_text = False
-        max_cover = 0.0
-        for j in range(lo, len(text_hits)):
-            h = text_hits[j]
-            if h.timestamp > t1:
-                break
-            if h.side and h.side != ev.side:
-                continue
-            # 同一 OCR 帧内用屏幕坐标即可; 跨帧(窗口内不同时刻)必须用文档坐标,
-            # 否则滚动量(实测单步 100+px)会把同一条消息判成"不重叠"。
-            h_geo = _geo(h.box, h.timestamp)
-            if not _center_within(h_geo, gate_geo):
-                continue
-            inter = _overlap_area(gate_geo, h_geo)
-            if inter / max(1.0, h.box[2] * h.box[3]) >= contain:
-                is_text = True
-                break
-            max_cover = max(max_cover, inter / max(1.0, aw * ah))
-        if not is_text and max_cover >= cover:
-            # 反证优先: 框内已检出的时长标签说明这是(可能带转写的)语音气泡
-            has_label = any(
-                (d.side == ev.side or not d.side)
-                and t0 <= d.timestamp <= t1
-                and getattr(d, "box", None)
-                and _center_within(_geo(d.box, d.timestamp), gate_geo)
-                for d in dur
-            )
-            is_text = not has_label
+        is_text = _probe_is_text(gate_box, float(anchor_t), pad_s)
+        # 第二判据: 再用**首个观测**判一次。稳定观测所在帧可能恰好没被 OCR 到
+        # (实测 v1 "好，到了给你打电话" 只在 t=30.57 的帧里有 OCR 行, 而它的稳定
+        # 观测在更早的帧) → 单看稳定观测会漏判, 多出一只伪语音气泡把其后所有语音
+        # 的收发方向整体顶偏一位。
+        if (not is_text and getattr(ev, "stable_box", None)
+                and ev.box and tuple(ev.box) != tuple(gate_box)):
+            is_text = _probe_is_text(ev.box, float(ev.timestamp), pad_s)
         if is_text:
             dropped += 1
         else:
@@ -987,6 +1017,7 @@ def cluster_static_observations(observations: List[dict],
             last_box=(x_mid, y_stable, w_mid, h_mid),
             stable_timestamp=t_anchor,
             stable_box=(x_mid, y_stable, w_mid, h_mid),
+            obs_times=tuple(sorted(float(it[1]) for it in g)),
             source="vision"))
     logger.info("静止观测聚类: %d 次观测 → %d 个气泡簇",
                 len(observations), len(out))

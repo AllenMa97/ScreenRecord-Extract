@@ -29,7 +29,7 @@ OCR 返回的也是多行(每行带独立bbox)。组装前必须先按"同一气
 """
 
 import re
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -45,6 +45,7 @@ _BUBBLE_GAP_MAX = 12.0      # 普通行距上限(px): 不超过则无需像素�
 _BUBBLE_GAP_RELAXED = 70.0  # 段内空行最大间距(px): 超过必为两个气泡
 _BUBBLE_GAP_OVERLAP_MAX = -8.0   # 允许的bbox重叠(px, 负gap)
 _FULL_LINE_RATIO = 0.75     # 满行宽度比例
+_SIDE_CONFLICT_ALIGN_TOL = 6  # 方向冲突豁免: 居中折行块两行左右边缘的最大对齐差(px)
 _MAX_OVERLAP = 4            # 换行拆词最大重叠字符数
 _ROW_FRAGMENT_OVERLAP = 0.7  # 同视觉行垂直重叠比例
 _ROW_FRAGMENT_GAP_MAX = 40.0  # 同视觉行左右碎片最大水平间隙(px)
@@ -349,7 +350,7 @@ def classify_side_line(line: TrackedLine, roi_width: int,
 # handled by STAMP_RE (needed for message timestamps) and never dropped here.
 _SYS_CENTER_TOL = 0.08      # 居中容差(ROI宽度比例, 与时间分隔条同口径)
 _SYS_MAX_LEN = 20           # "无方向 + 居中"时的短文本上限(字符数)
-_SYS_MAX_WIDTH_RATIO = 0.45  # 短文本捷径只认"窄行": 行宽占 ROI 宽度达到此比例
+_SYS_MAX_WIDTH_RATIO = 0.35  # 短文本捷径只认"窄行": 行宽占 ROI 宽度达到此比例
                             # 即判为气泡折行(见 is_centered_system_prompt 说明)
 # 已知系统提示模式(保守列举, 只收录明确的系统提示措辞)
 SYSTEM_PROMPT_RE = re.compile(
@@ -360,6 +361,8 @@ SYSTEM_PROMPT_RE = re.compile(
     r"|以上是打招呼"
     r"|开启了朋友验证"
     r"|通过了.*验证"            # 对方通过了你的朋友验证请求
+    r"|朋友验证请求"            # 发送朋友验证请求，对方验证通过后，才能聊天
+    r"|验证通过后"
     r"|对方正在输入"
 )
 
@@ -698,22 +701,44 @@ def is_ui_chrome_line(line: TrackedLine, frame_provider,
 
 
 def drop_ui_chrome(lines: List[TrackedLine], frame_provider,
-                   chat_enabled: bool = True
+                   chat_enabled: bool = True,
+                   bubble_frame_provider=None
                    ) -> Tuple[List[TrackedLine], List[str]]:
     """剔除 App 界面装饰行 / drop fixed app-furniture lines.
 
     返回: (保留的跟踪行, 被剔除行的文本列表)。无帧提供器/非聊天界面时原样返回。
+
+    bubble_frame_provider: 可选, provider(fid) -> [(bbox, side)]。行中心落在
+    YOLO 气泡框内 = 这是聊天消息, 直接保留。深色主题下气泡填充是浅色大色块、
+    与墙纸台阶很大, 面板形态判据会把**整条长消息气泡**误判成界面卡片
+    (实测一次性误删 25 条正文), YOLO 气泡框是比颜色/台阶更可靠的反证。
     """
     if not lines or frame_provider is None or not chat_enabled:
         return list(lines), []
     kept: List[TrackedLine] = []
     dropped: List[str] = []
     for line in lines:
+        if bubble_frame_provider is not None and _inside_yolo_bubble(
+                line, bubble_frame_provider):
+            kept.append(line)
+            continue
         if is_ui_chrome_line(line, frame_provider, chat_enabled):
             dropped.append((line.text or "").strip())
             continue
         kept.append(line)
     return kept, dropped
+
+
+def _inside_yolo_bubble(line: TrackedLine, bubble_frame_provider) -> bool:
+    """该行中心是否落在其首次出现帧的某个YOLO气泡框内 = 是聊天消息。"""
+    fid = getattr(line, "first_seen_frame", None)
+    if not fid:
+        return False
+    try:
+        bubbles = bubble_frame_provider(fid)
+    except Exception:
+        return False
+    return bool(bubbles) and _bubble_box_of(_pos(line), bubbles) is not None
 
 
 def ends_sentence(text: str) -> bool:
@@ -959,9 +984,60 @@ def _pixel_same_bubble(a: TrackedLine, b: TrackedLine,
     return True
 
 
+_BUBBLE_HINT_PAD = 4    # YOLO气泡框对文本行中心点的包含容差(px)
+
+
+def _bubble_box_of(bbox, bubbles) -> Optional[Tuple[int, int, int, int]]:
+    """返回包住该文本行中心点的YOLO气泡框(多个候选取面积最小者); 无则None。"""
+    if not bbox or not bubbles:
+        return None
+    x1, y1, x2, y2 = bbox
+    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    best, best_area = None, None
+    for item in bubbles:
+        bb = item[0] if isinstance(item, (list, tuple)) and item else None
+        if not isinstance(bb, (list, tuple)) or len(bb) < 4:
+            continue
+        try:
+            bx1, by1, bx2, by2 = (int(v) for v in bb[:4])
+        except (TypeError, ValueError):
+            continue
+        if not (bx1 - _BUBBLE_HINT_PAD <= cx <= bx2 + _BUBBLE_HINT_PAD
+                and by1 - _BUBBLE_HINT_PAD <= cy <= by2 + _BUBBLE_HINT_PAD):
+            continue
+        area = max(1, (bx2 - bx1) * (by2 - by1))
+        if best_area is None or area < best_area:
+            best, best_area = (bx1, by1, bx2, by2), area
+    return best
+
+
+def _same_yolo_bubble(a: TrackedLine, b: TrackedLine,
+                      bubble_frame_provider) -> bool:
+    """两条OCR行是否落在同一帧的同一个YOLO气泡框内。
+
+    只在"首次出现帧相同"时比较(跨帧气泡框随滚动位移, 不可直接比)。仅用于
+    **放行合并**: 判不出或不同框时返回False, 继续走几何判据兜底, 避免YOLO
+    漏检反而把原本能合并的行拆开。
+    """
+    fa, fb = a.first_seen_frame, b.first_seen_frame
+    if not fa or fa != fb:
+        return False
+    try:
+        bubbles = bubble_frame_provider(fa)
+    except Exception:
+        return False
+    if not bubbles:
+        return False
+    ba = _bubble_box_of(_pos(a), bubbles)
+    bb = _bubble_box_of(_pos(b), bubbles)
+    return ba is not None and ba == bb
+
+
 def _same_bubble(a: TrackedLine, b: TrackedLine,
                  classify_side: Callable[[TrackedLine], str],
-                 frame_provider: Callable[[int], Optional[object]] = None) -> bool:
+                 frame_provider: Callable[[int], Optional[object]] = None,
+                 roi_width: int = 0,
+                 bubble_frame_provider=None) -> bool:
     """两行是否位于同一个聊天气泡"""
     a_side = classify_side(a)
     b_side = classify_side(b)
@@ -976,18 +1052,39 @@ def _same_bubble(a: TrackedLine, b: TrackedLine,
     # 水平无重叠 → 不同气泡(如时间戳、居中系统提示)
     if min(x2a, x2b) - max(x1a, x1b) <= 0:
         return False
-    # 收发方向均明确时要求一致
+    # YOLO气泡框是"同一卡片"的最直接证据: 气泡内多行(含末行变短导致边缘锚点
+    # 不齐)一律视为同一条消息。几何判据在"我方气泡文本左对齐、末行更短"时
+    # 会因右边缘差过大而误拆, 这里直接放行。
+    if (bubble_frame_provider is not None
+            and _same_yolo_bubble(a, b, bubble_frame_provider)):
+        return True
+    # 收发方向均明确时要求一致。例外: 居中整宽卡片(如防诈骗提示卡)的像素
+    # 定侧会随行宽逐行翻转(白底块边界/图标色块证据不均), 同一张卡片的两行
+    # 可能被判成"发/收"两个方向而被拆散。判据: 两行都水平居中 + 左右边缘
+    # 同时对齐 + 间距在普通行距内 → 同一条折行元素, 忽略方向冲突。
+    # / Exception: centered full-width cards flip pixel side row by row; when both
+    # rows are centered, both edges align and the gap is a normal line gap, keep
+    # them in one group despite the side conflict.
     if a_side and b_side and a_side != b_side:
-        return False
-    anchor_a, ax_a = _bubble_anchor(a_side, pa)
-    anchor_b, ax_b = _bubble_anchor(b_side, pb)
-    if anchor_a and anchor_b:
-        if not (anchor_a == anchor_b and abs(ax_a - ax_b) <= _BUBBLE_ALIGN_TOL):
+        both_centered = (roi_width > 0
+                         and _is_horizontally_centered(pa, roi_width)
+                         and _is_horizontally_centered(pb, roi_width))
+        both_aligned = (abs(x1a - x1b) <= _SIDE_CONFLICT_ALIGN_TOL
+                        and abs(x2a - x2b) <= _SIDE_CONFLICT_ALIGN_TOL)
+        if not (both_centered and both_aligned
+                and gap <= _BUBBLE_GAP_MAX):
             return False
-    # 方向未知(居中/未配置ROI宽度): 任一边缘对齐即视为同气泡
-    elif not (abs(x1a - x1b) <= _BUBBLE_ALIGN_TOL
-              or abs(x2a - x2b) <= _BUBBLE_ALIGN_TOL):
-        return False
+    else:
+        anchor_a, ax_a = _bubble_anchor(a_side, pa)
+        anchor_b, ax_b = _bubble_anchor(b_side, pb)
+        if anchor_a and anchor_b:
+            if not (anchor_a == anchor_b
+                    and abs(ax_a - ax_b) <= _BUBBLE_ALIGN_TOL):
+                return False
+        # 方向未知(居中/未配置ROI宽度): 任一边缘对齐即视为同气泡
+        elif not (abs(x1a - x1b) <= _BUBBLE_ALIGN_TOL
+                  or abs(x2a - x2b) <= _BUBBLE_ALIGN_TOL):
+            return False
     # 大间距(段内空行)需要像素验证为同一气泡才合并
     if gap > _BUBBLE_GAP_MAX:
         if frame_provider is None or not _pixel_same_bubble(a, b, frame_provider):
@@ -1023,7 +1120,9 @@ def _join_lines(buf: List[TrackedLine], bubble_width: float) -> TrackedLine:
 
 def merge_wrapped_lines(tracked_lines: List[TrackedLine],
                         classify_side,
-                        frame_provider: Callable[[int], Optional[object]] = None
+                        frame_provider: Callable[[int], Optional[object]] = None,
+                        roi_width: int = 0,
+                        bubble_frame_provider=None
                         ) -> Tuple[List[TrackedLine], int]:
     """合并同一聊天气泡内的换行碎片为完整消息。
 
@@ -1037,6 +1136,10 @@ def merge_wrapped_lines(tracked_lines: List[TrackedLine],
                        lambda line: classify_side(_pos(line), ...) 即可。
         frame_provider: 可选, 按帧序号(1基)取ROI帧的回调, 用于像素验证大间距
                         是否同一气泡; None 时大间距保守不合并。
+        roi_width: ROI 宽度(px), 用于识别水平居中的整宽卡片并豁免方向冲突;
+                    0 表示未知, 不启用豁免。
+        bubble_frame_provider: 可选, provider(fid) -> [(bbox, side)], 该帧的
+                    YOLO气泡框; 提供时"同一气泡框内的多行"直接视为同一消息。
 
     返回:
         (合并后的跟踪行列表, 合并处数)
@@ -1060,7 +1163,8 @@ def merge_wrapped_lines(tracked_lines: List[TrackedLine],
             chunks.append(("stamp", line))
             continue
         if (cur and abs(cur[-1].first_timestamp - line.first_timestamp) < 1e-6
-                and _same_bubble(cur[-1], line, classify_side, frame_provider)):
+                and _same_bubble(cur[-1], line, classify_side, frame_provider,
+                                 roi_width, bubble_frame_provider)):
             cur.append(line)
         else:
             if cur:
@@ -1173,3 +1277,50 @@ def absorb_wrap_tail_leftovers(lines: List[TrackedLine], classify_side,
     if not dropped_ids:
         return list(lines), 0
     return [l for l in lines if id(l) not in dropped_ids], len(dropped_ids)
+
+
+def drop_outside_content_area(lines: List[TrackedLine],
+                              content_band: Optional[Sequence[int]],
+                              roi_origin_provider,
+                              ) -> Tuple[List[TrackedLine], int]:
+    """剔除落在终版内容带之外的跟踪行(顶部导航/搜索栏/底部输入条)。
+
+    预热期 ROI 尚未收敛时用的是初始 ROI(通常更高), 顶部"搜索""NEW"等页面 UI
+    也会被 OCR 成文本行并进入跟踪, 之后 ROI 收紧到消息内容带却不会回头清理。
+    这里按"首次出现帧的 ROI 原点"把行坐标换算成整屏坐标, 行中心落在内容带
+    外的直接剔除。
+
+    参数:
+        lines: 跟踪行
+        content_band: 终版 ROI (x, y, w, h), 为空时不做过滤
+        roi_origin_provider: (frame_id) -> (x, y) 该帧 ROI 在整屏中的原点
+    返回:
+        (保留的跟踪行, 剔除条数)
+    """
+    if not lines or not content_band or roi_origin_provider is None:
+        return list(lines), 0
+    try:
+        _, band_top, _, band_h = (int(v) for v in content_band)
+    except (TypeError, ValueError):
+        return list(lines), 0
+    if band_h <= 0:
+        return list(lines), 0
+    band_bottom = band_top + band_h
+    kept: List[TrackedLine] = []
+    dropped = 0
+    for line in lines:
+        bbox = _pos(line)
+        if not bbox or len(bbox) < 4:
+            kept.append(line)
+            continue
+        try:
+            origin = roi_origin_provider(int(line.first_seen_frame or 0)) or (0, 0)
+            cy = int(origin[1]) + (int(bbox[1]) + int(bbox[3])) // 2
+        except (TypeError, ValueError, IndexError):
+            kept.append(line)
+            continue
+        if cy < band_top or cy > band_bottom:
+            dropped += 1
+            continue
+        kept.append(line)
+    return kept, dropped

@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import difflib
+import re
 from collections import defaultdict
 from typing import Dict, List, Optional, Sequence
 
@@ -34,6 +35,21 @@ from typing import Dict, List, Optional, Sequence
 _INSERT_ADOPT_RATIO = 0.5
 # 删除某参考字符需超过"总权重 x 此比例"才采纳(严格多数)。
 _DELETE_ADOPT_RATIO = 0.5
+# 行尾插入片段的"截断恢复"通道: 多数帧可能漏读尾部(如 "一切正常，晚安" 只有
+# 2 帧完整读到, 其余帧读成 "一切正常"), 严格的 50% 权重永远不采纳, 尾部信息
+# 被整体丢掉。尾部片段只要被 >= 此观测数重复读到, 且全为中文/中文标点, 就采纳。
+# / Tail-insert recovery: a suffix read by >= N observations is adopted even
+# without a strict majority, because truncated readings otherwise erase it.
+_TAIL_INSERT_MIN_OBS = 2
+_TAIL_INSERT_MAX_LEN = 8
+# 仅中文与中文/全角标点, 防止把 OCR 噪声(拉丁字符/数字/符号)当消息尾部补回。
+_CJK_TEXT_RE = re.compile(
+    r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef，。！？、；：…—～·]+")
+
+
+def _is_cjk_tail(seg: str) -> bool:
+    """尾部插入片段是否只由中文/中文标点组成(截断恢复的安全门槛)。"""
+    return bool(seg) and bool(_CJK_TEXT_RE.fullmatch(seg))
 
 
 def consensus_text(texts: Sequence[str],
@@ -58,10 +74,12 @@ def consensus_text(texts: Sequence[str],
         return obs[0][0]
 
     total_w = sum(w for _, w in obs)
-    # 每个不同文本的权重和
+    # 每个不同文本的权重和 / 观测次数
     text_w: Dict[str, float] = defaultdict(float)
+    text_cnt: Dict[str, int] = defaultdict(int)
     for t, w in obs:
         text_w[t] += w
+        text_cnt[t] += 1
     # 参考串: 权重和最大; 平票取更长者(更完整)
     ref = max(text_w, key=lambda t: (text_w[t], len(t)))
 
@@ -72,6 +90,8 @@ def consensus_text(texts: Sequence[str],
     del_votes: List[float] = [0.0] * n
     # 插入票: 在参考下标 i 之前插入某片段的权重 (含尾部锚点 n)
     ins_votes: List[Dict[str, float]] = [defaultdict(float) for _ in range(n + 1)]
+    # 插入片段的观测次数(尾部截断恢复用, 权重可能被多数票淹没)
+    ins_cnt: List[Dict[str, int]] = [defaultdict(int) for _ in range(n + 1)]
 
     # 参考串自身的字符, 由"与参考串相同的观测"投出
     for i, ch in enumerate(ref):
@@ -93,9 +113,13 @@ def consensus_text(texts: Sequence[str],
                 for k in range(paired, r_len):        # 参考更长 → 删除票
                     del_votes[i1 + k] += w
                 if t_len > r_len:                     # 观测更长 → 插入票
-                    ins_votes[i2][t[j1 + paired:j2]] += w
+                    seg = t[j1 + paired:j2]
+                    ins_votes[i2][seg] += w
+                    ins_cnt[i2][seg] += text_cnt[t]
             elif tag == "insert":
-                ins_votes[i2][t[j1:j2]] += w
+                seg = t[j1:j2]
+                ins_votes[i2][seg] += w
+                ins_cnt[i2][seg] += text_cnt[t]
             elif tag == "delete":
                 for k in range(i1, i2):
                     del_votes[k] += w
@@ -122,6 +146,14 @@ def consensus_text(texts: Sequence[str],
     for seg, wv in ins_votes[n].items():
         if wv > _INSERT_ADOPT_RATIO * total_w and wv > best_seg_w:
             best_seg, best_seg_w = seg, wv
+    if not best_seg:
+        # 截断恢复: 尾部片段未被多数帧读到(多数帧把尾部漏掉), 但被 >=2 帧
+        # 重复读到且全为中文/中文标点 → 采纳, 保住消息尾部(如 "，晚安")。
+        for seg, wv in ins_votes[n].items():
+            if (ins_cnt[n].get(seg, 0) >= _TAIL_INSERT_MIN_OBS
+                    and len(seg) <= _TAIL_INSERT_MAX_LEN
+                    and _is_cjk_tail(seg) and wv > best_seg_w):
+                best_seg, best_seg_w = seg, wv
     if best_seg:
         out.append(best_seg)
 

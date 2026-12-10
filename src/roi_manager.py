@@ -46,6 +46,14 @@ class RoiManager:
         self._min_content_ratio: float = float(config.get("min_content_ratio", 0.3))
         self._pad_rows: int = int(config.get("pad_rows", 8))
 
+        # 单帧结构法参数(时序法不可信时的兜底, 见 _structural_box)
+        self._struct_tol: int = int(config.get("structural_tol", 16))
+        self._struct_row_min: float = float(config.get("structural_row_min", 0.12))
+        self._struct_panel_min: float = float(config.get("structural_panel_min", 0.90))
+        self._struct_panel_rows: int = int(config.get("structural_panel_rows", 30))
+        self._struct_max_ratio: float = float(config.get("structural_max_ratio", 0.92))
+        self._ref_frame: Optional[np.ndarray] = None   # 首帧(结构法用)
+
         # 时序活动率缓冲
         self._activity: Optional[np.ndarray] = None   # 每行活跃帧计数
         self._pairs: int = 0                           # 累计帧对数
@@ -68,6 +76,117 @@ class RoiManager:
             roi_h = max(roi_h, 100)
         return (x, y, roi_w, roi_h)
 
+    # ---- 单帧结构法(时序法不可信时的兜底) ----------------------------------
+    @staticmethod
+    def _close_gaps(mask: np.ndarray, max_gap: int) -> np.ndarray:
+        """把布尔行掩码里 <= max_gap 行的缺口补上(整行被宽气泡占满时会断带)。"""
+        out = mask.copy()
+        idx = np.flatnonzero(mask)
+        if idx.size < 2:
+            return out
+        gaps = np.diff(idx)
+        for (a, b), g in zip(zip(idx[:-1], idx[1:]), gaps):
+            if 1 < g <= max_gap + 1:
+                out[a + 1:b] = True
+        return out
+
+    @staticmethod
+    def _longest_run(mask: np.ndarray) -> Tuple[int, int]:
+        """返回布尔数组里最长连续 True 段的 (start, length)。"""
+        best_start, best_len, cur = 0, 0, None
+        for i, a in enumerate(mask):
+            if a:
+                if cur is None:
+                    cur = i
+            elif cur is not None:
+                if i - cur > best_len:
+                    best_start, best_len = cur, i - cur
+                cur = None
+        if cur is not None and len(mask) - cur > best_len:
+            best_start, best_len = cur, len(mask) - cur
+        return best_start, best_len
+
+    def _structural_box(self) -> Optional[Tuple[int, int, int, int]]:
+        """由**单帧的行级色彩结构**推断聊天视口(不依赖时序活动)。
+
+        为什么 / Why:
+          大量真实录屏**开头是静止的**(用户先看着屏幕, 之后才滚动/点语音),
+          预热期内没有任何整屏变化 → 行活动率全 0, 时序法必然失败, 只能退回
+          固定 margin; 而 margin 与真实 UI 不符时, 顶部标题栏会被 OCR 成正文、
+          底部最后几条消息被切掉(实测 432x960 微信: 真实视口 99~879, margin
+          给的是 60~840)。单帧结构在这种情况下仍然可用:
+
+          ① 纯色底聊天(微信/QQ 等): 取画面中部的中位色作"聊天底色", 逐行统计
+             与底色接近的像素占比, 底色占比高的最长连续行带即聊天视口; 标题栏/
+             输入栏是另一种纯色(通常更白), 占比≈0, 自然被排除。
+          ② 照片/渐变壁纸聊天: 底色法失效(壁纸不是纯色), 改用"上下纯色面板"
+             判据 —— 顶部状态栏/标题栏/横幅与底部输入栏/Tab 栏是**整行同色**的
+             面板, 从画面上下边缘向内扫描, 连续的高均匀度行即 chrome, 剩下的
+             中段就是聊天视口。
+
+        返回 (x, y, w, h); 两种判据都不可信时返回 None(调用方退回 margin)。
+        """
+        frame = self._ref_frame
+        if frame is None or frame.size == 0:
+            return None
+        h, w = frame.shape[:2]
+        if h < 160 or w < 60:
+            return None
+        arr = frame.astype(np.int16)
+        x = self._margin_left
+        roi_w = w - self._margin_left - self._margin_right
+        if roi_w <= 0:
+            return None
+
+        # ① 纯色底法
+        c0, c1 = int(h * 0.35), int(h * 0.65)
+        if c1 - c0 >= 8:
+            bg = np.median(arr[c0:c1].reshape(-1, 3), axis=0)
+            dev = np.abs(arr - bg[None, None, :]).max(axis=2)
+            row_bg = (dev <= self._struct_tol).mean(axis=1).astype(np.float32)
+            k = 9
+            row_bg = np.convolve(row_bg, np.ones(k, np.float32) / k, mode="same")
+            mask = self._close_gaps(row_bg >= self._struct_row_min, 24)
+            start, length = self._longest_run(mask)
+            # 覆盖几乎整屏的"带"不是视口(说明 chrome 与聊天底色同色, 判据失效)
+            if (self._min_content_ratio * h <= length
+                    and length <= self._struct_max_ratio * h):
+                return (x, int(start), roi_w, int(length))
+
+        # ② 上下纯色面板法(照片/渐变壁纸)
+        row_med = np.median(arr, axis=1)                       # (H, 3)
+        row_uni = (np.abs(arr - row_med[:, None, :]).max(axis=2) <= 6).mean(axis=1)
+        top = 0
+        while top < h and row_uni[top] >= self._struct_panel_min:
+            top += 1
+        bottom = h
+        while bottom > 0 and row_uni[bottom - 1] >= self._struct_panel_min:
+            bottom -= 1
+        if (top >= self._struct_panel_rows or
+                h - bottom >= self._struct_panel_rows):
+            top = max(top, 0)
+            bottom = min(bottom, h)
+            if bottom - top >= self._min_content_ratio * h:
+                return (x, int(top), roi_w, int(bottom - top))
+        return None
+
+    def _fallback_box(self, margin_box: Tuple[int, int, int, int],
+                      reason: str) -> Tuple[int, int, int, int]:
+        """时序法不可信时的兜底: 先试单帧结构法, 仍不可信才退配置margin。"""
+        box = self._structural_box()
+        if box is not None:
+            self._roi_box = box
+            self._logger.log(
+                "roi_manager", "structural",
+                f"结构法ROI({reason}): {box}",
+                extra={"roi": list(box), "reason": reason})
+            return box
+        self._logger.log(
+            "roi_manager", "adaptive",
+            f"{reason}且结构法不可用, 回退margin / fallback to margins",
+            extra={"roi": list(margin_box), "reason": reason})
+        return margin_box
+
     def detect_roi(self, frame: np.ndarray) -> Tuple[int, int, int, int]:
         """
         从帧中检测ROI
@@ -80,6 +199,9 @@ class RoiManager:
         h, w = frame.shape[:2]
         self._frame_size = (w, h)
         self._roi_box = self._margin_box()
+        if self._ref_frame is None:
+            # 结构法兜底用: 只留首帧(预热期内画面结构不会变)
+            self._ref_frame = frame.copy()
         self._logger.log("roi_manager", "detect",
                          f"ROI: x={self._roi_box[0]}, y={self._roi_box[1]}, "
                          f"w={self._roi_box[2]}, h={self._roi_box[3]}, "
@@ -101,6 +223,8 @@ class RoiManager:
             return
         h, w = frame.shape[:2]
         self._frame_size = (w, h)
+        if self._ref_frame is None:
+            self._ref_frame = frame.copy()
         if self._activity is None or self._activity.shape[0] != h:
             self._activity = np.zeros(h, dtype=np.int32)
             self._ref_gray = None
@@ -129,7 +253,7 @@ class RoiManager:
         self._finalized = True
         margin_box = self._margin_box()
         if not self._adaptive or self._pairs < 10:
-            return margin_box
+            return self._fallback_box(margin_box, "预热数据不足")
 
         h = self._activity.shape[0]
         ratio = self._activity.astype(np.float32) / self._pairs
@@ -138,7 +262,17 @@ class RoiManager:
         win = max(1, h // 64)
         kernel = np.ones(win, dtype=np.float32) / win
         smooth = np.convolve(ratio, kernel, mode="same")
-        active = smooth >= self._ratio_min
+        # 阈值: 绝对门限为主; 但**滚动很少的录屏**(全程只翻一两屏)里视口行的
+        # 活动率可能只有 0.01~0.03, 绝对门限 0.05 会把整条视口判成"无活动"
+        # (实测 v1/v3 整片预扫描仍得到 0 活跃行)。故当绝对门限高于"最活跃行的
+        # 35%"时改用相对门限, 让"只要变化过就算内容行"成立。
+        r_max = float(smooth.max())
+        thr = self._ratio_min
+        if r_max > 0 and thr > 0.35 * r_max:
+            thr = max(0.35 * r_max, 0.004)
+        active = smooth >= thr
+        # 桥接小缺口: 视口内个别行(整行被宽气泡占满/恰好无内容经过)可能不活跃
+        active = self._close_gaps(active, 24)
 
         # 最长连续活跃带
         best_start, best_len = 0, 0
@@ -154,15 +288,15 @@ class RoiManager:
         if cur_start is not None and h - cur_start > best_len:
             best_start, best_len = cur_start, h - cur_start
 
-        # 内容带过小 → 结果不可信, 回退margin(如全静止视频/整屏无变化)
+        # 内容带过小 → 时序法不可信(如开头长时间静止的录屏), 改用单帧结构法
         if best_len < self._min_content_ratio * h:
             self._logger.log(
                 "roi_manager", "adaptive",
-                f"内容带过小({best_len}/{h}), 回退margin / Band too small, "
-                f"fallback to margins",
+                f"内容带过小({best_len}/{h}), 改用结构法 / Band too small, "
+                f"try structural",
                 extra={"best_len": int(best_len), "frame_h": int(h),
                        "pairs": self._pairs})
-            return margin_box
+            return self._fallback_box(margin_box, "时序活动带过小")
 
         top = max(0, best_start - self._pad_rows)
         bottom = min(h, best_start + best_len + self._pad_rows)

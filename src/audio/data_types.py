@@ -59,6 +59,10 @@ class VoiceEvent:
     # 偏移曲线共基准; 滚动途中的观测会与曲线错位一整步滚动量。
     stable_timestamp: Optional[float] = None
     stable_box: Optional[Tuple[float, float, float, float]] = None
+    # 所有"屏幕静止且该气泡在屏"的观测时刻(升序)。timestamp/end_time 只是首末
+    # 观测, 中间可能离开过屏幕再回来(录屏来回滚动时很常见), 不能当作连续可见区间;
+    # 判断"某段音频播放时这只气泡是否在屏"必须用本字段(见 report_merge._vis_overlap)。
+    obs_times: Tuple[float, ...] = ()
 
 
 @dataclass

@@ -8,11 +8,13 @@
                              语音说的内容"; 未配对的(静音/被提前滚走)保留空文本。
   3. 注入聊天段落          : 把配好对的语音内容以 "- +Ns [语音][报/收] ：text"
                              形式按时间插入对应视觉段落的 content, 使语音内容真正
-                             进聊天记录流水。注入**按转写段(一句一次)**进行, 而不是
-                             按气泡把整簇拼接成一行: 一个气泡的时间窗经常横跨相邻
-                             若干条消息(气泡检测窗过宽), 拼接会把多条不同消息粘成
-                             一条; 逐段注入保证每条内容仍可单独对齐。气泡级的聚合
-                             文本仍完整保留在 result["voice_events"] 里。
+                             进聊天记录流水。顺序对齐路径下已按"一条语音 = 一组"
+                             归并(见 `_group_utterances`), **一组只注入一行** ——
+                             长语音被 VAD 切成多段时, 逐段注入会把一条消息拆成多行,
+                             行数虚高、次序被撑乱。时间配对路径仍逐段注入: 一个气泡
+                             的时间窗可能横跨相邻多条消息, 拼接会把不同消息粘成一条,
+                             逐段注入保证每条内容仍可单独对齐。气泡级的聚合文本仍完整
+                             保留在 result["voice_events"] 里。
                              注入前做**视觉×音频跨路去重**: 屏幕上已有同一句(经 OCR
                              与 LLM 组装出的视觉行)时不再重复注入, 避免同一消息两路
                              各出一条导致输出冗余。
@@ -50,7 +52,8 @@ def _fmt_video(sec: float) -> str:
 # 该消息的代表, 且经过 LLM 纠错通常更干净)。
 # Same utterance arriving from both paths must be emitted once: skip the audio
 # line when a near-duplicate visual line already exists in the assembled content.
-_CROSS_PATH_DUP_SIM = 0.60     # 归一化相似度门限(ASR 与 OCR/LLM 的差异常剩 0.62~0.95)
+_CROSS_PATH_DUP_SIM = 0.85     # 归一化相似度门限(ASR 与 OCR 的差异常剩 0.62~0.95)
+_CROSS_PATH_BLOCK_RATIO = 0.65  # 最长公共连续片段 / 较短一方长度(转文字气泡的兜底判据)
 _CROSS_PATH_LEN_RATIO = 0.6    # 长度比门限(min/max): 长短悬殊不做判重, 防偶然相似
 _CROSS_PATH_MIN_LEN = 4        # 过短文本(如"好。")不做跨路判重, 避免误杀
 # "开头相同、后半段悬殊"保护 / shared-prefix, lopsided-tail guard:
@@ -211,13 +214,45 @@ def _is_cross_path_duplicate(audio_text: str, visual_texts: List[tuple]) -> bool
         # 开头相同但后半段长短悬殊 → 两条不同消息(见 `_shared_prefix_with_lopsided_tail`)
         if _shared_prefix_with_lopsided_tail(a, v):
             continue
-        if SequenceMatcher(None, a, v).ratio() >= _CROSS_PATH_DUP_SIM:
+        sm = SequenceMatcher(None, a, v)
+        # 判重口径: 整体相似度要高, **或**较短一方被"最长公共连续片段"覆盖大半。
+        # 只看 ratio(旧门限 0.60)会把"到了小区门口给我打电话"与"好，到了给你打电话"
+        # 这类**同主题不同消息**误判成重复, 导致真实语音行被整条丢弃(实测 v1 丢
+        # "到了小区门口给我打电话"); 而"语音转文字"气泡的 OCR 文本与 ASR 文本即便
+        # 差一两个字, 最长公共片段也必然占满较短一方(实测 0.57~1.00)。
+        if sm.ratio() >= _CROSS_PATH_DUP_SIM:
+            return True
+        blk = sm.find_longest_match(0, len(a), 0, len(v)).size
+        if blk >= _CROSS_PATH_BLOCK_RATIO * min(len(a), len(v)):
             return True
     return False
 
 
-# 相邻语音段间隔小于该秒数时视为同一条语音(气泡可能被 VAD 按长时间停顿切开)
-SEG_JOIN_GAP_S = 0.9
+# 相邻语音段间隔小于该秒数时视为同一条语音(气泡可能被 VAD 按长时间停顿切开)。
+# 标定: 同一句话内部停顿实测 <=0.48s; 而两条**独立语音**之间隔着"播完→再点开",
+# 实测最小 0.86s(v2 两段紧邻的播放)。取 0.6 落在两者之间: 既能把长语音拼回一条,
+# 又不会把两条独立语音粘成一行(0.9 会把 v2 的两条并掉, 直接丢一条消息)。
+SEG_JOIN_GAP_S = 0.6
+
+# 归并的**上限**: 两条"独立语音"之间隔着"点开→播完→再点开", 实测最小间隔 1.14s;
+# 而同一句话内部的停顿实测 <=0.48s。超过本门限仍强行合并会把两条消息粘成一行,
+# 故修正槽位时只允许在 <= 本门限的间隔上合并, 否则宁可多出一组。
+# / Upper bound for merging adjacent segments into one utterance.
+SEG_JOIN_MAX_GAP_S = 1.6
+
+# 顺序对齐的"可见性"证据(见 `_assign_bubbles_with_visibility`): 语音播放期间,
+# 被播放的那只气泡必然在屏上。气泡的可见时间窗来自静止帧观测窗口, 两侧留
+# 一点余量(播放动画会让个别帧判不出静止, 观测窗口可能略早结束)。
+PAIR_VIS_PAD_S = 0.75
+# "同屏"判据的纵向容差(文档像素)。在屏气泡的文档区间只覆盖**被完整观测到**的
+# 那几只, 屏幕上下边缘还有半只气泡/边距不在区间里; 实测同一屏的基准气泡可能比
+# 区间端点低 65~200px(v2b 的顺序播放), 那仍是同屏、不应修正。只有基准离开这个
+# 容差(≈半屏)才算"整整差一屏"(v2 的倒序点播, 差值 1000px 以上)。
+PAIR_SAME_SCREEN_PAD_PX = 350.0
+# 可见候选过多时不做修正: 候选多到整屏几乎全是气泡时, 可见性已无区分力,
+# 这时仍以顺序对齐为准(避免"矫枉过正")。实测一屏最多 8 只气泡(v2 底屏), 取 12
+# 只挡"整片气泡几乎都在屏"的极端情形。
+PAIR_REPAIR_MAX_CANDS = 12
 
 # 兜底配对的**最大时间间隔**(秒) / fallback pairing max endpoint gap (seconds)
 # 主循环只认领"落在事件时刻 t 附近 max_match_gap_s 内"的段; 但气泡检测器常把事件
@@ -433,7 +468,9 @@ def _looks_static_overlay(events: List[VoiceEvent],
     """
     if not segs or not events:
         return False
-    if len(events) < 0.6 * len(segs):
+    # 气泡数与"归并后的语音条数"大体相当才够对齐(长语音被 VAD 切成多段时, 段数
+    # 会远大于气泡数, 直接比段数会把顺序对齐误判成不可用)。
+    if len(events) < 0.6 * len(_group_utterances(segs, len(events))):
         return False
     peak = 0
     for seg in segs[:STATIC_OVERLAY_PROBE_SEGS]:
@@ -445,6 +482,152 @@ def _looks_static_overlay(events: List[VoiceEvent],
                 on_screen += 1
         peak = max(peak, on_screen)
     return peak >= STATIC_OVERLAY_MIN_ON_SCREEN
+
+
+def _group_utterances(segs: List[VoiceUtterance], n_slots: int
+                      ) -> List[List[int]]:
+    """把 ASR 段归并成"一条语音 = 一个组"(下标列表), 保证一段音频只产出一行。
+
+    为什么 / Why:
+      VAD 会按停顿把一条长语音切成多段(实测 45s 语音被切成 6~7 段), 顺序对齐
+      又是"第 k 段音频 ↔ 第 k 只气泡"的一一映射, 于是**一条长语音会占掉后面几条
+      气泡的槽位**, 其后所有语音的收发方向整体错位, 且输出被拆成多行。
+
+    两步 / Two passes:
+      1) **按间隔归并**(与槽位数无关): 段间间隔 <= `SEG_JOIN_GAP_S` 即同一条语音。
+         这一步对"段数 <= 气泡数"同样必须做 —— 实测 v4 一条 5s 语音在内部停顿处
+         被切成两段, 段数没超过气泡数, 旧逻辑因此没有归并, 同一条语音被注入两行。
+      2) 若段数仍多于气泡槽位, 继续合并"间隔最小"的相邻组; 但只接受间隔 <=
+         `SEG_JOIN_MAX_GAP_S` 的合并 —— 再大就不是同一句话内部的停顿, 而是两条
+         独立语音, 强行合并会把它们粘成一行且带走对方的收发方向。
+    """
+    n = len(segs)
+    if n == 0:
+        return []
+    if n_slots <= 0:
+        return [[i] for i in range(n)]
+    groups: List[List[int]] = [[0]]
+    for i in range(1, n):
+        if segs[i].start - segs[i - 1].end <= SEG_JOIN_GAP_S:
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    while len(groups) > n_slots:
+        best, best_gap = -1, None
+        for k in range(len(groups) - 1):
+            gap = segs[groups[k + 1][0]].start - segs[groups[k][-1]].end
+            if best_gap is None or gap < best_gap:
+                best, best_gap = k, gap
+        if best < 0 or best_gap > SEG_JOIN_MAX_GAP_S:
+            break
+        groups[best] = groups[best] + groups[best + 1]
+        del groups[best + 1]
+    return groups
+
+
+def _visible_span(ev: VoiceEvent) -> Tuple[float, float]:
+    """气泡的"在屏时间窗" / on-screen window from the stability observations."""
+    t0 = float(ev.timestamp)
+    t1 = ev.end_time if ev.end_time is not None else (
+        ev.last_timestamp if ev.last_timestamp is not None else t0)
+    return t0, max(t0, float(t1))
+
+
+def _vis_overlap(ev: VoiceEvent, t0: float, t1: float) -> float:
+    """气泡是否"在音频播放期间在屏" / on-screen at playback time.
+
+    优先用逐次静止观测时刻(`obs_times`): 首末观测之间的区间**不代表连续可见**
+    (录屏来回滚动时, 同一气泡会离开屏幕再回来; 实测 v2 有气泡的首末观测跨了
+    85s, 中间大半时间并不在屏), 只有"播放窗口(±余量)内确实观测到它"才算在屏。
+    没有逐次观测时(跟踪事件路径)退回首末区间重叠。
+    """
+    times = getattr(ev, "obs_times", ()) or ()
+    if times:
+        return 1.0 if any(t0 - PAIR_VIS_PAD_S <= t <= t1 + PAIR_VIS_PAD_S
+                          for t in times) else 0.0
+    a0, a1 = _visible_span(ev)
+    return max(0.0, min(a1, t1 + PAIR_VIS_PAD_S)
+               - max(a0, t0 - PAIR_VIS_PAD_S))
+
+
+def _bubble_doc(ev: VoiceEvent,
+                scroll_curve: Optional[List[Tuple[float, float]]]) -> float:
+    """气泡锚点的文档纵坐标(无滚动曲线时退回屏幕纵坐标, 仅用于同屏比较)。"""
+    t, y = _bubble_anchor(ev)
+    if y is None:
+        return 0.0
+    if not scroll_curve:
+        return float(y)
+    return float(y) + scroll_offset_at(scroll_curve, t if t is not None else 0.0)
+
+
+def _assign_bubbles_with_visibility(ordered: List[VoiceEvent],
+                                    groups: List[List[int]],
+                                    segs: List[VoiceUtterance],
+                                    scroll_curve: Optional[List[Tuple[float, float]]] = None
+                                    ) -> Tuple[List[int], int]:
+    """顺序对齐为基准 + 可见性证据做**局部修正**, 返回 (每组的气泡下标, 修正数)。
+
+    为什么要混合 / Why hybrid:
+      顺序对齐("第 k 段 ↔ 聊天顺序第 k 只气泡")在"预置静态聊天 + 按聊天顺序播放"
+      的录屏里最稳(不需要逐帧检测在屏状态), 但它对**播放顺序**敏感: 用户若从最新
+      一条往回点播(v2), 或屏上存在从未点开的气泡, 第 k 段与第 k 只气泡就不再对应。
+      反过来, "播放期间在屏的气泡"是独立证据, 但它只给出一个集合, 集合内的先后仍
+      需要顺序对齐。故本函数**不替换**顺序对齐:
+        * 基准气泡在播放期间确实在屏 → 一律保留顺序对齐的结果;
+        * 基准气泡与播放时屏上的气泡**不在同一屏**(文档位置离开在屏气泡的文档
+          区间超过 `PAIR_SAME_SCREEN_PAD_PX`, 约半屏) → 说明第 k 段与第 k 只气泡
+          确实错位, 才改到"可见且未被占用"的候选里文档序最接近的一个; 候选过多
+          时放弃修正。
+      关键护栏是"同屏"判据: 气泡只是**观测窗口没覆盖到播放时刻**(同一屏、检测
+      晚入场)时仍以顺序对齐为准 —— 实测 v1 若在这种情况下改锚点, 语音行会被挪到
+      同屏其它消息之后(逆序对 3→6); 而 v2 的倒序点播里基准气泡整整差一屏, 必须改。
+    这样只在证据与顺序**明确矛盾**时才动, 修正量以日志给出行数, 便于回归核对。
+    """
+    n = len(ordered)
+    assign = list(range(len(groups)))
+    if n == 0:
+        return assign, 0
+    spans = [(segs[g[0]].start, segs[g[-1]].end) for g in groups]
+    overlap = [[_vis_overlap(ev, s0, s1) for ev in ordered] for s0, s1 in spans]
+    docs = [_bubble_doc(ev, scroll_curve) for ev in ordered]
+    # 基准气泡在屏 → 占位保留, 后面对"基准不在屏"的组修正是不会抢走它们的。
+    reserved = {k for k in range(len(groups))
+                if k < n and overlap[k][k] > 0.0}
+    changed = 0
+    for k, (s0, s1) in enumerate(spans):
+        if k >= n or overlap[k][k] > 0.0:
+            continue
+        cands = [j for j in range(n)
+                 if j not in reserved and overlap[k][j] > 0.0]
+        if not cands:
+            continue
+        # 同屏护栏: 基准气泡的文档位置仍落在**所有**在屏气泡的文档区间内 → 只是
+        # 观测窗口没覆盖到播放时刻, 不是错位, 保留顺序对齐(避免把语音行挪到同屏
+        # 别处)。注意要用全部在屏气泡(含已被其它组占用的), 否则区间会被缩小。
+        vis_all = [docs[j] for j in range(n) if overlap[k][j] > 0.0]
+        if vis_all and (min(vis_all) - PAIR_SAME_SCREEN_PAD_PX
+                        <= docs[k]
+                        <= max(vis_all) + PAIR_SAME_SCREEN_PAD_PX):
+            continue
+        if len(cands) > PAIR_REPAIR_MAX_CANDS:
+            # 可见候选过多 = 可见性已无区分力, 保留基准。
+            continue
+        dur = max(0.0, s1 - s0)
+
+        def _rank(j: int) -> tuple:
+            lab = getattr(ordered[j], "audio_duration", None)
+            # 时长标签(若有)接近音频组时长者优先; 缺失时该证据不参与比较。
+            dcost = abs(float(lab) - dur) if lab else 0.0
+            bad = bool(lab) and dcost > max(2.0, 0.5 * dur)
+            return (bad, dcost, abs(j - k))
+
+        j = min(cands, key=_rank)
+        assign[k] = j
+        reserved.add(j)
+        changed += 1
+    return assign, changed
+
 
 
 def pair_voice_events_by_order(events: List[VoiceEvent],
@@ -467,28 +650,40 @@ def pair_voice_events_by_order(events: List[VoiceEvent],
     segs = _text_segments(segments)
     ordered = _ordered_bubbles(order_bubbles if order_bubbles else events,
                                scroll_curve)
+    groups = _group_utterances(segs, len(ordered))
+    assign, changed = _assign_bubbles_with_visibility(ordered, groups, segs,
+                                                      scroll_curve)
     out = []
-    for k, seg in enumerate(segs):
-        ev = ordered[k] if k < len(ordered) else None
+    for k, idxs in enumerate(groups):
+        j = assign[k]
+        ev = ordered[j] if j < len(ordered) else None
         anchor_t, anchor_y = _bubble_anchor(ev)
+        text = "".join(segs[i].text for i in idxs if segs[i].text)
         out.append({
-            "timestamp": seg.start,
-            "end_time": seg.end,
+            "timestamp": segs[idxs[0]].start,
+            "end_time": segs[idxs[-1]].end,
             "side": ev.side if ev else None,
             "confidence": ev.confidence if ev else 0.0,
             "source": getattr(ev, "source", "vision") if ev else "audio",
             "duration": "",
             "audio_duration": None,
-            "text": (seg.text or ""),
+            "text": text,
             "matched": ev is not None,
-            "consumed_ids": [k],
+            "consumed_ids": list(idxs),
+            # 已按"一条语音 = 一组"归并: 注入时一组只产出一行(见 merge_into_result)。
+            "grouped": True,
+            # 组的顺序槽位 / 实际采用的气泡槽位: 两者不同即"可见性证据修正过",
+            # 供回归逐条核对(见 `_assign_bubbles_with_visibility`)。
+            "order_slot": k,
+            "bubble_slot": j,
             # 气泡侧锚点: 供聊天面板把语音行插到正确位置(见 merge_into_result)。
             # 顺序对齐时 timestamp 是音频段时刻, 与气泡上屏时刻无关, 必须单独保留;
             # 位置取**稳定停留后**的观测, 才能与同一屏的文本行共基准。
             "bubble_timestamp": anchor_t,
             "bubble_y": anchor_y,
         })
-    logger.info("顺序对齐配对: %d 段音频 ↔ %d 只气泡", len(segs), len(ordered))
+    logger.info("顺序对齐配对: %d 组音频 ↔ %d 只气泡(可见性修正 %d 组)",
+                len(out), len(ordered), changed)
     return out
 
 
@@ -841,11 +1036,92 @@ def _interleave_lines(lines: List[str], voice_entries: List[dict],
     for j, v in enumerate(voice_entries):
         entries.append({"t": v["t"], "y": v["y"], "doc": v.get("doc"),
                         "seq": base + j, "line": v["line"]})
-    if all(e.get("doc") is not None for e in entries):
+    cover = _fill_missing_doc(entries)
+    if cover >= 0.6:
         return "\n".join(e["line"] for e in
                          sorted(entries, key=lambda e: (e["doc"], e["seq"])))
     return "\n".join(e["line"] for e in _screen_order(entries))
 
+
+
+def _fill_missing_doc(entries: List[dict]) -> float:
+    """给缺 `doc` 的条目补文档坐标, 返回补齐后的 doc 覆盖率。
+
+    为什么 / Why:
+      `_interleave_lines` 旧口径要求**全部**条目都有 doc, 只要有一条缺(常见于
+      语音气泡没拿到稳定观测框)就整体退回"首见时刻 + 3s 分屏"的旧排序, 语音行
+      因此被排到它前面那条文本之前(实测 v1 逆序对 14 个)。部分缺失时用"时间上
+      最近的已知条目"按屏幕 y 差外推即可, 不必整体退化。
+    """
+    known = [e for e in entries if e.get("doc") is not None]
+    if not known:
+        return 0.0
+    for e in entries:
+        if e.get("doc") is not None:
+            continue
+        same = [k for k in known
+                if abs(k["t"] - e["t"]) <= ORDER_SCREEN_GAP_S]
+        pool = same or known
+        k = min(pool, key=lambda k: abs(k["t"] - e["t"]))
+        e["doc"] = float(k["doc"]) + (float(e["y"]) - float(k["y"]))
+    return len(known) / float(len(entries))
+
+
+def _global_doc_resort(sections: List[dict], anchors: List[dict],
+                       voice_items: List[dict]) -> None:
+    """把**所有段落**的行按文档纵坐标全局重排, 消除跨段落逆序。
+
+    为什么 / Why:
+      段落是按"录制时间"切分的(某段时间没采到新行就另起一段), 而聊天记录的
+      真实顺序由**文档坐标**决定: 同一屏里先看到的行可能属于更早的消息, 也可能
+      因为滚动/抽稀被划进后一段(实测 v1: "记下了"(doc 686) 落在 t=40.4 的第三段,
+      而 doc 858 的 "可以" 在第二段 → 跨段逆序)。段落内排序修好后, 跨段的逆序
+      只能靠全局重排消除。
+
+    仅在"整片是同一段连续聊天"(无内容缺口)且 doc 覆盖率足够时合并为单一段落;
+    否则保持原段落结构不动(多场景/有缺口的录屏不能把不同场景揉到一起)。
+    """
+    if len(sections) < 2 or not anchors:
+        return
+    if any(s.get("gaps") for s in sections):
+        return
+    items: List[dict] = []
+    seq = 0
+    # 语音行的文档坐标来自配对气泡的锚点(见 merge_into_result), 不能靠"继承同段
+    # 上一条视觉行" —— 语音行常常排在段落开头, 继承不到任何坐标, 会把覆盖率拉到
+    # 门限以下而整体放弃重排(实测 v2 五段全部以语音行开头 → 重排未生效)。
+    voice_doc = {e["line"]: e.get("doc") for e in (voice_items or [])}
+    last_doc = None
+    for si, sec in enumerate(sections):
+        last_doc = None
+        for ln in (sec.get("content", "") or "").split("\n"):
+            if not ln.strip():
+                continue
+            if ln in voice_doc:
+                doc = voice_doc[ln]
+            else:
+                a = _match_anchor(_strip_line_prefix(ln), anchors)
+                doc = a.get("doc") if a is not None else None
+            if doc is None:
+                # LLM 改写/未跟踪到的行: 继承同段上一行的文档坐标, 保持相邻关系
+                doc = last_doc
+            else:
+                last_doc = doc
+            items.append({"doc": doc, "seq": seq, "line": ln})
+            seq += 1
+    if not items:
+        return
+    cover = _fill_missing_doc(items)
+    if cover < 0.6:
+        return
+    items.sort(key=lambda e: (e["doc"], e["seq"]))
+    sections[0]["content"] = "\n".join(e["line"] for e in items)
+    stamps = []
+    for sec in sections:
+        stamps.extend(sec.get("timestamps", []) or [])
+    sections[0]["timestamps"] = stamps
+    for sec in sections[1:]:
+        sec["content"] = ""
 
 
 def merge_into_result(result: dict, transcript: TranscriptResult,
@@ -909,14 +1185,20 @@ def merge_into_result(result: dict, transcript: TranscriptResult,
                                         (y0 + scroll_offset_at(scroll_curve, t0)
                                          if scroll_curve else None))})
         by_sec = {}
+        voice_items = []
         skipped_dup = 0
         for p in paired:
             side = f"[{p['side']}] " if p["side"] else ""
-            for i in (p.get("consumed_ids") or []):
-                if i < 0 or i >= len(segs):
-                    continue
-                seg = segs[i]
-                text = (seg.text or "").strip()
+            ids = [i for i in (p.get("consumed_ids") or [])
+                   if 0 <= i < len(segs)]
+            if p.get("grouped") and ids:
+                # 顺序对齐已按"一条语音 = 一组"归并: 整组只产出一行。长语音被 VAD
+                # 切成多段时, 逐段注入会把同一条消息拆成多行(且每行重复同一气泡的
+                # 收发方向), 行数虚高、次序也被撑乱。
+                items = [(segs[ids[0]], (p.get("text") or "").strip())]
+            else:
+                items = [(segs[i], (segs[i].text or "").strip()) for i in ids]
+            for seg, text in items:
                 if not text:
                     continue
                 idx = _section_window(sections, seg.start)
@@ -934,12 +1216,9 @@ def merge_into_result(result: dict, transcript: TranscriptResult,
                 ay = float(anchor_y if anchor_y is not None else 0.0)
                 doc = (ay + scroll_offset_at(scroll_curve, at)
                        if (scroll_curve and anchor_y is not None) else None)
-                by_sec.setdefault(idx, []).append({
-                    "t": at,
-                    "y": ay,
-                    "doc": doc,
-                    "line": line,
-                })
+                entry = {"t": at, "y": ay, "doc": doc, "line": line}
+                by_sec.setdefault(idx, []).append(entry)
+                voice_items.append(entry)
         if skipped_dup:
             stats["voice_cross_path_dups"] = skipped_dup
         for idx, entries in sorted(by_sec.items()):
@@ -952,6 +1231,8 @@ def merge_into_result(result: dict, transcript: TranscriptResult,
                 merged = "\n".join([ln for ln in lines]
                                    + [e["line"] for e in entries])
             sections[idx]["content"] = merged
+        # 跨段落全局文档序重排(段落按录制时间切分, 聊天顺序由文档坐标决定)
+        _global_doc_resort(sections, anchors, voice_items)
 
     # 更新摘要
     total_segs = len(transcript.segments)

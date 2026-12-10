@@ -27,6 +27,10 @@ audio:
   # 视觉语音气泡检测(作为音频→聊天配对的时间锚点) / visual voice-bubble scan
   bubble_enabled: true
   bubble_threshold: 0.45             # VoiceBubble.voice_score 阈值(过滤误检)
+  # 最短存续(毫秒): 只被单帧采到的候选是滚动/背景分割的瞬时伪影(白底聊天界面
+  # 两块消息之间的空白带会被误切成"语音气泡"), 真气泡至少连续 2 帧(0.2s)。
+  # 150ms 只滤掉"0 存续"的单帧闪影, 不影响被连续采到的真实气泡。
+  min_bubble_ms: 150
   # 元素模型补充语音判定: 调 AiServer /api/v1/yolo/element 的 Voice 类, 与视觉
   # 波形检测按 IoU 去重合并(视觉覆盖多 App 皮肤, 模型召回/置信度更稳)。仅在
   # 静止帧按间隔抽样调用以控制耗时; 服务不可用时熔断冷却。
@@ -311,11 +315,25 @@ roi:
   # becomes the content region; chrome (clock ticks/icon toggles = low-
   # frequency events with tiny activity ratio) is excluded automatically.
   adaptive: true                    # 启用自适应检测(0=纯margin裁剪) / Enable adaptive ROI
+  # 整片预扫描: 正式处理前先低帧率扫全片累计行活动率再定稿 ROI。录屏开头常整屏
+  # 静止(预热期行活动率全 0), 只靠预热帧必然退回 margin; 全片证据才能定出真实
+  # 聊天视口(实测 432x960 微信真实视口 99~879, margin 给的是 60~840)。
+  # Whole-video pre-scan: accumulate row activity over the entire video (low fps,
+  # decode only) before processing, so a static opening cannot defeat the ROI.
+  prescan: true
+  prescan_interval_s: 0.25          # 预扫描采样间隔(秒) / pre-scan sampling interval
+  prescan_max_frames: 480           # 预扫描帧数上限(超出则自动放稀) / pre-scan frame cap
   compute_width: 160                # 活动率计算的降采样宽度 / Downsample width for activity
   noise_floor: 2.0                  # 行/全局像素差低于此值视为静止(压缩噪声) / diff below = static
-  activity_ratio_min: 0.05          # 行活动率>=此值判内容行 / Row activity ratio -> content
-  min_content_ratio: 0.3            # 内容带高占屏比下限: 低于则回退margin / Min content band ratio
-  pad_rows: 8                       # 内容带上下外扩(px), 防切半行文本 / Boundary padding
+  activity_ratio_min: 0.05          # 行活动率>=此值判内容行(滚动很少时会自动降为相对门限)
+  min_content_ratio: 0.3            # 内容带高占屏比下限: 低于则改用单帧结构法 / Min content band ratio
+  pad_rows: 4                       # 内容带上下外扩(px), 防切半行文本 / Boundary padding
+  # 单帧结构法(时序法不可信时的兜底, 见 src/roi_manager.py::_structural_box)
+  structural_tol: 16                # 与聊天底色的最大通道差(纯色底判据)
+  structural_row_min: 0.12          # 行内"底色像素"占比下限
+  structural_panel_min: 0.90        # 上下纯色面板的行均匀度下限(照片壁纸判据)
+  structural_panel_rows: 30         # 上下纯色面板最少行数
+  structural_max_ratio: 0.92        # 纯色底判据给出的带若覆盖超过此比例视为判据失效
   # 聊天/非聊天界面分离 / Chat vs non-chat scene separation
   # 帧级判定当前ROI是否聊天界面: 非聊天帧(点开回单/截图后的全屏查看器、银行页、
   # 设置页、小程序页等)的OCR行整帧丢弃, 从入口挡住非聊天内容污染正文。
@@ -494,12 +512,18 @@ ocr:
   # are dropped (plus kana/short-Chinese-fragment rules); static frames use
   # min_confidence.
   scroll_confidence_threshold: 0.65  # 滚动帧低置信度过滤阈值 / Scroll-frame confidence threshold
-  # OCR行级最低置信度(所有帧生效): 真实聊天正文的PP-OCR置信度普遍>=0.95, 而气泡
-  # 波形图标/滚动半截行的误识置信度明显更低(实测0.56~0.81), 低于此阈值的行直接
-  # 丢弃, 避免噪声行被当消息输出或与相邻正文粘行。
-  # Per-line OCR confidence floor (all frames): real chat text scores >=0.95 while
-  # waveform icons / half-scrolled lines score far lower (measured 0.56~0.81).
-  min_confidence: 0.85
+  # OCR行级最低置信度(所有帧生效): 早期按"真实正文>=0.95"的假设取 0.85, 但对
+  # 432x960 微信风格界面逐行实测发现**真实正文的置信度随长度下降**: 长句 0.93~0.99,
+  # 短消息"在吗"0.78 / "记下了"0.84 / "行，五年的话可能缺氟"0.84 —— 0.85 会把真实
+  # 短消息整条丢掉(且它们往往只在一个静止帧里出现, 丢了就再也召不回)。
+  # 误识(波形图标/滚动半截行)多为数字/符号/假名, 已由其它规则过滤, 故门限下调。
+  # Per-line OCR confidence floor (all frames): real chat text scores 0.78~0.99
+  # depending on length (short replies are systematically lower), so 0.85 dropped
+  # genuine short messages.
+  min_confidence: 0.75
+  # 短中文行(<=6字)的置信度门限: 极短文本的识别分数天然偏低, 再放宽一档。
+  # Short Chinese lines (<=6 chars) get an even lower floor.
+  short_confidence: 0.60
 
 bubble_detector:
   # 气泡框检测(可插拔): 把OCR文本行绑定到气泡框, 为收发方向提供直接证据。
