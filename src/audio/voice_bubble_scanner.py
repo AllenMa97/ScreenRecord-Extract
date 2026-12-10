@@ -26,7 +26,11 @@ import numpy as np
 
 from .data_types import VoiceEvent
 from src.visual.scroll_motion import estimate_step_dy
-from src.visual.voice_bubble_detector import VoiceBubble, detect_voice_bubbles
+from src.visual.voice_bubble_detector import (VoiceBubble, _ink_mask,
+                                              detect_voice_bubbles,
+                                              INNER_MARGIN_RATIO,
+                                              MIN_INNER_INK_PX,
+                                              MIN_INNER_INK_RATIO)
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +53,15 @@ SCROLL_SHIFT_MIN_VOTES = 3     # 全局平移估计: 最少票数, 不足则视�
 SAME_FRAME_EPS_S = 1e-6
 SAME_FRAME_IOU_MERGE = 0.5     # 例外: 同帧且框几乎重合 → 同一气泡的重复框
 
-# 形状反证 / shape veto: 语音气泡必然是"宽 >= 高"的圆角块。实测右侧滚动条
-# 145x350 的 voice_score 可达 0.66, 会在**没有任何人声**的视频里凭空生成一条
-# 语音事件; 竖长条一律不是语音气泡。
-VOICE_MAX_TALL_RATIO = 1.2
+# 形状反证 / shape veto: 语音气泡必然是"明显宽 > 高"的短横条。实测右侧滚动条
+# 145x350(高/宽=2.4)、底部卡片区 353x373(1.06)、509x542(1.06) 都会被视觉检测
+# 当成语音候选, 在**没有任何人声**的视频里凭空生成语音事件; 一律排除。
+# 真语音气泡的高/宽通常 <=0.5(最短的也远小于0.8)。
+VOICE_MAX_TALL_RATIO = 0.8
+# 高度反证: 语音气泡只是屏幕上一小截短横条。实测消息卡片/底部面板(373px、
+# 542px 高)会被掩码切成"气泡"; 高度超过 ROI 12% 的块不是语音气泡(真气泡
+# 通常 <=6%)。检测器自身的 0.35 是为兼容大号粉色气泡, 这里只用于语音判定。
+VOICE_MAX_H_RATIO = 0.12
 
 # "屏幕静止"判定: 相邻采样帧做相位相关(图像侧帧级纵向运动), 位移≈0 且响应足够
 # 高 → 该帧为静止帧。只有静止帧上的气泡 y 才与滚动偏移曲线共基准; 滚动途中的
@@ -122,6 +131,10 @@ class VoiceBubbleScanner:
         self._started = False
         self._events: List[VoiceEvent] = []
         self._pending: List[Tuple[float, bool, list, Optional[int], ROI_TYPE]] = []
+        # 任务式元素检测的"像素反证"素材: job_key -> (降采样帧, scale)。
+        # 元素模型补出的新候选同样要过竖长条/过高/内部空白反证, 但异步取结果时
+        # 原始帧已不在手边; 只留宽 320 的小图(约 550KB/帧), 用后即弃。
+        self._pending_grays: dict = {}
         self._prev_gray: Optional[np.ndarray] = None
         self._pc_win = None
         self._scroll_offset = 0.0
@@ -137,6 +150,7 @@ class VoiceBubbleScanner:
         self.scroll_curve = []
         self._events = []
         self._pending = []
+        self._pending_grays = {}
         self._prev_gray = None
         self._pc_win = None
         self._scroll_offset = 0.0
@@ -157,10 +171,13 @@ class VoiceBubbleScanner:
                 dets = (self._jobs.element_result(job_key, timeout=remain)
                         if remain > 0 else None)
                 if dets:
-                    self._merge_element_dets(cands, dets, x, y, w, h, ts)
+                    self._merge_element_dets(
+                        cands, dets, x, y, w, h, ts,
+                        frame_info=self._pending_grays.pop(job_key, None))
             self._update_active(cands, ts, self._events, progress,
                                 is_static=is_static)
         self._pending = []
+        self._pending_grays = {}
         events = sorted(self._events, key=lambda e: e.timestamp)
         self._events = []
         self._started = False
@@ -326,6 +343,8 @@ class VoiceBubbleScanner:
                 continue
             if b.h > b.w * VOICE_MAX_TALL_RATIO:
                 continue
+            if b.h > h * VOICE_MAX_H_RATIO:
+                continue
             if is_static:
                 # 静止帧的原始观测(不参与跨帧身份合并): 只保留**完整可见**的框,
                 # 贴边截断的框高度失真, 其 y 无法换算成可靠的文档坐标。
@@ -352,6 +371,11 @@ class VoiceBubbleScanner:
             if self._jobs is not None:
                 job_key = _SCAN_JOB_KEY_BASE + frame_index
                 self._jobs.submit(job_key, roi_bgr)
+                hh, ww = roi_bgr.shape[:2]
+                sc = min(1.0, 320.0 / max(1, ww))
+                self._pending_grays[job_key] = (
+                    cv2.resize(roi_bgr, None, fx=sc, fy=sc,
+                               interpolation=cv2.INTER_AREA), sc)
             else:
                 self._merge_element_voice(cands, roi_bgr, x, y, w, h, ts)
         if self._jobs is not None:
@@ -369,11 +393,16 @@ class VoiceBubbleScanner:
             dets = self._element.detect(roi_bgr, classes=("Voice",))
         except Exception:
             return
-        self._merge_element_dets(cands, dets, ox, oy, roi_w, roi_h, ts)
+        hh, ww = roi_bgr.shape[:2]
+        sc = min(1.0, 320.0 / max(1, ww))
+        info = (cv2.resize(roi_bgr, None, fx=sc, fy=sc,
+                           interpolation=cv2.INTER_AREA), sc)
+        self._merge_element_dets(cands, dets, ox, oy, roi_w, roi_h, ts,
+                                 frame_info=info)
 
     def _merge_element_dets(self, cands: List[VoiceBubble], dets,
                             ox: int, oy: int, roi_w: int, roi_h: int,
-                            ts: float) -> None:
+                            ts: float, frame_info=None) -> None:
         """把元素模型检出的 Voice 框并入候选(与视觉框按 IoU 去重)。
 
         Voice 框与聊天气泡几乎重合(实测模型框≈气泡框), 故 IoU>=0.4 视为同一
@@ -405,6 +434,11 @@ class VoiceBubbleScanner:
                     break
             if merged:
                 continue
+            # 视觉没覆盖的"模型新增"候选也要过像素反证: 模型框同样可能罩住
+            # 滚动条/消息间空白带。与视觉框重合的候选已过全部门控, 不再重复。
+            if not self._element_candidate_ok(x1, y1, bw, bh, roi_h,
+                                              frame_info):
+                continue
             cands.append(vb)
             # 静止帧的原始观测: 供文档坐标聚类重建气泡清单
             if y1 >= 2 and y2 <= roi_h - 2:
@@ -416,6 +450,38 @@ class VoiceBubbleScanner:
                     "voice_score": float(d.confidence),
                     "confidence": float(d.confidence),
                 })
+
+    @staticmethod
+    def _element_candidate_ok(x1: float, y1: float, bw: float, bh: float,
+                              roi_h: int, frame_info) -> bool:
+        """元素模型"新增候选"的像素反证(与视觉候选同一套判据)。
+
+        - 竖长条(滚动条/侧边控件)一定不是语音气泡;
+        - 高度超过 ROI 一小截的块是卡片/面板, 不是语音气泡;
+        - 框内部(裁掉四边)必须有波形/时长墨水, 否则只是消息之间的空白背景带。
+        无帧素材(结果未就绪/已清理)时只做形状判据, 不因缺证据而误杀。
+        """
+        if bh > bw * VOICE_MAX_TALL_RATIO:
+            return False
+        if roi_h > 0 and bh > roi_h * VOICE_MAX_H_RATIO:
+            return False
+        if frame_info is None:
+            return True
+        small, scale = frame_info
+        sx1, sy1 = int(x1 * scale), int(y1 * scale)
+        sx2, sy2 = int((x1 + bw) * scale), int((y1 + bh) * scale)
+        crop = small[max(0, sy1):max(0, sy2), max(0, sx1):max(0, sx2)]
+        if crop.size == 0:
+            return True
+        h, w = crop.shape[:2]
+        my = max(1, int(round(h * INNER_MARGIN_RATIO)))
+        mx = max(1, int(round(w * INNER_MARGIN_RATIO)))
+        inner = crop[my:h - my, mx:w - mx]
+        if inner.size == 0:
+            return True
+        ink = int((_ink_mask(inner) > 0).sum())
+        return (ink >= MIN_INNER_INK_PX
+                and ink >= MIN_INNER_INK_RATIO * inner.size)
 
     def _dedup_events(self, events: List[VoiceEvent],
                       merge_window_s: float = 1.2,
