@@ -73,6 +73,34 @@ _VARIANT_SIM = 0.85          # 归一化文本相似度阈值 / normalized simil
 _VARIANT_MIN_LEN = 8         # 前缀包含判重的最短长度(防"好"被长消息吸走) / min length
 _VARIANT_MIN_RATIO = 0.35    # 前缀包含判重的最短长度占比 / min length ratio
 _VARIANT_PREFIX_SIM = 0.90   # 前缀对齐相似度(容忍截断处的1~2字OCR差异) / prefix sim
+# 短回复身份常量 / short-reply identity:
+# "好"/"行"/"收到"这类回复天然会重复出现, 文本相同**不代表同一条消息**;
+# 判重必须以"气泡身份"为准, 聊天时间(或首次出现时刻)就是最便宜的身份证据。
+# 仅对不超过该长度的纯短回复放宽, 长消息仍按文本判重(滚动回看必须去重)。
+_SHORT_REPLY_MAX_LEN = 4
+_CLOCK_RE = re.compile(r"\d{1,2}:\d{2}")
+
+
+def _head_clock(head: str) -> str:
+    """行首聊天时间("18:57"/"23:47")→ 身份键; 无时间返回空串。"""
+    m = _CLOCK_RE.search(head or "")
+    return m.group(0) if m else ""
+
+
+def _distinct_short_reply(prev_head: str, head: str, content: str) -> bool:
+    """同文本短回复是否为**另一条消息** / whether an identical short reply is new.
+
+    语音/文本气泡里"好"可以出现多次, 它们是不同气泡、不同消息。文本判重会把
+    第二条起全部吞掉(实测 v2 的 4 条"好"、v2b 的"行"/"收到")。这里用聊天时间
+    作为气泡身份: 两次出现的时间不同(或一方有时间、另一方没有)→ 不判重。
+    时间完全相同或都没有时间 → 视为同一条消息的重复观测, 仍去重。
+    """
+    if len((content or "").strip()) > _SHORT_REPLY_MAX_LEN:
+        return False
+    ta, tb = _head_clock(prev_head), _head_clock(head)
+    if not ta and not tb:
+        return False
+    return ta != tb
 
 
 def _variant_key(text: str) -> str:
@@ -630,6 +658,17 @@ class LlmClient:
                 continue
             hit = best_authority(content)
             if hit is None:
+                # 未被权威行覆盖的行(短回复"您好"/"确定"、LLM微调过标点的行、
+                # 系统通知等)必须原样保留: 短于 _REJOIN_MIN_LEN 的回复永远匹配
+                # 不到权威行, 直接丢弃会把整段对话删空(实测只剩卡片长文本)。
+                # 同文本短回复按"聊天时间"区分身份(见 _distinct_short_reply):
+                # "好"在同一对话里可以出现多次, 它们是不同气泡, 不能按文本吞掉。
+                if any(_is_same_message(e[0], content)
+                       and not _distinct_short_reply(flat[e[1]][0], head, content)
+                       for e in emitted):
+                    row[1] = None       # 与已输出内容重复(滚动回看)
+                    continue
+                emitted.append([content, idx])
                 continue
             t, line = hit
             dup = next((e for e in emitted
@@ -806,9 +845,16 @@ class LlmClient:
             # 不是聊天消息, 降级路径也一律丢弃(与LLM提示规则8一致)
             if _DATE_DIVIDER_RE.fullmatch(text) or text in _ONLINE_STATUS:
                 continue
-            # 滚动回看去重: 与已见行高度相似则跳过
-            if any(text_similarity(text, seen) > 0.95
-                   for seen in seen_index.similar_candidates(text, 0.95)):
+            # 滚动回看去重: 与已见行高度相似则跳过。
+            # 短回复("好"/"行"/"收到")例外: 跟踪行本身就是气泡身份(同一气泡的
+            # 多帧观测已合并为一条跟踪行), 同文本的不同跟踪行是**不同消息**,
+            # 按文本去重会把第二条起全部吞掉。
+            # Short replies are keyed by tracked-bubble identity, not by text.
+            is_short_reply = (len(text) <= _SHORT_REPLY_MAX_LEN
+                              and bool(self._classify_side(line)))
+            if (not is_short_reply
+                    and any(text_similarity(text, seen) > 0.95
+                            for seen in seen_index.similar_candidates(text, 0.95))):
                 continue
             # 滚动残影过滤(见keep_line)
             if not keep_line(line, text):

@@ -607,22 +607,29 @@ def test_roi_adaptive() -> bool:
     print(f"  [scrolling+clock] ROI={box} (顶={top}, 底={bottom}) "
           f"→ {'PASS' if ok1 else 'FAIL'}")
 
-    # ---- 案例2: 全静止视频 → 无内容带, 回退margin ----
+    # ---- 案例2: 全静止视频 → 时序无证据, 用单帧结构法兜底 ----
     rm2 = RoiManager(cfg, logger)
     rm2.detect_roi(base_frame())
     for _ in range(60):
         rm2.feed_frame(base_frame())         # 完全相同的帧 / identical frames
     box2 = rm2.finalize()
-    ok2 = box2 == margin_box
+
+    def structural_ok(box) -> bool:
+        """结构法应命中灰色内容带(约 57~1803), 不碰顶/底纯色栏。"""
+        t, b = box[1], box[1] + box[3]
+        return (box[0] == 0 and box[2] == W
+                and 50 <= t <= 70 and 1790 <= b <= 1810)
+
+    ok2 = structural_ok(box2)
     print(f"  [all-static] ROI={box2} → {'PASS' if ok2 else 'FAIL'}")
 
-    # ---- 案例3: 数据不足(<10帧对) → 回退margin ----
+    # ---- 案例3: 数据不足(<10帧对) → 同样用单帧结构法兜底 ----
     rm3 = RoiManager(cfg, logger)
     rm3.detect_roi(base_frame())
     rm3.feed_frame(base_frame())
     rm3.feed_frame(base_frame())
     box3 = rm3.finalize()
-    ok3 = box3 == margin_box
+    ok3 = structural_ok(box3)
     print(f"  [insufficient-pairs] ROI={box3} → {'PASS' if ok3 else 'FAIL'}")
 
     # ---- 案例4: adaptive关闭 → 恒为margin ----
@@ -680,6 +687,7 @@ def test_ui_noise_filter() -> bool:
     class _Stub:
         _scroll_conf = 0.65
         _ocr_min_conf = 0.85
+        _ocr_short_conf = 0.60
 
     roi_w, roi_h = 432, 780
 
@@ -787,7 +795,14 @@ def test_assembly_equivalence() -> bool:
         def keep(line, text):
             if line.observation_count() > 1:
                 return line.confidence >= 0.90
-            if len(text) <= 2 or line.confidence < 0.70:
+            if len(text) <= 2:
+                # 短回复(1~2字): 有明确方向 + 气泡级尺寸 + 置信度过门即保留
+                from src.llm_client import (_SHORT_LINE_MIN_CONF,
+                                            _is_short_bubble)
+                return (line.confidence >= _SHORT_LINE_MIN_CONF
+                        and bool(side(line.bbox))
+                        and _is_short_bubble(line.bbox))
+            if line.confidence < 0.60:
                 return False
             return not any(frag(text, s) for s in seen_texts)
         sections, cur_t, cur_l, cur_s = [], None, [], []

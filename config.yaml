@@ -315,14 +315,18 @@ roi:
   # becomes the content region; chrome (clock ticks/icon toggles = low-
   # frequency events with tiny activity ratio) is excluded automatically.
   adaptive: true                    # 启用自适应检测(0=纯margin裁剪) / Enable adaptive ROI
-  # 整片预扫描: 正式处理前先低帧率扫全片累计行活动率再定稿 ROI。录屏开头常整屏
-  # 静止(预热期行活动率全 0), 只靠预热帧必然退回 margin; 全片证据才能定出真实
-  # 聊天视口(实测 432x960 微信真实视口 99~879, margin 给的是 60~840)。
-  # Whole-video pre-scan: accumulate row activity over the entire video (low fps,
-  # decode only) before processing, so a static opening cannot defeat the ROI.
+  # 前缀预扫描: 正式处理前先低帧率扫**视频前缀**(非整片), 累计行活动率后定稿
+  # ROI。录屏开头常整屏静止(预热期行活动率全 0), 只靠预热帧必然退回 margin;
+  # ROI 收敛即停, 只有"很晚才滚动"的录屏才吃满 prescan_max_decode_s。
+  # Prefix pre-scan: accumulate row activity over a low-fps prefix only (stops as
+  # soon as the ROI converges), so a static opening cannot defeat the ROI while
+  # long videos are not decoded end-to-end for this.
   prescan: true
   prescan_interval_s: 0.25          # 预扫描采样间隔(秒) / pre-scan sampling interval
-  prescan_max_frames: 480           # 预扫描帧数上限(超出则自动放稀) / pre-scan frame cap
+  prescan_max_decode_s: 60          # 预扫描解码上限(秒, 0=不限): 收敛即停, 仅兜底
+  prescan_min_pairs: 12             # 开始判断"收敛"所需的最少帧对数
+  prescan_min_motion_pairs: 5       # 其中"整屏确实在动"的帧对下限(太少则活动率不可信)
+  prescan_stable_tol: 8             # 两次探测的 ROI 上下界差 <= 此值(px)算收敛
   compute_width: 160                # 活动率计算的降采样宽度 / Downsample width for activity
   noise_floor: 2.0                  # 行/全局像素差低于此值视为静止(压缩噪声) / diff below = static
   activity_ratio_min: 0.05          # 行活动率>=此值判内容行(滚动很少时会自动降为相对门限)

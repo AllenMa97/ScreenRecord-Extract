@@ -57,6 +57,11 @@ class RoiManager:
         # 时序活动率缓冲
         self._activity: Optional[np.ndarray] = None   # 每行活跃帧计数
         self._pairs: int = 0                           # 累计帧对数
+        self._motion_pairs: int = 0                    # 其中"整屏确实在动"的帧对
+        self._prescan_min_pairs: int = int(config.get("prescan_min_pairs", 12))
+        self._prescan_min_motion_pairs: int = int(
+            config.get("prescan_min_motion_pairs", 5))
+        self._prescan_stable_tol: int = int(config.get("prescan_stable_tol", 8))
         self._ref_gray: Optional[np.ndarray] = None    # 上一帧降采样灰度
         self._frame_size: Tuple[int, int] = (0, 0)     # (w, h) 帧尺寸
         self._finalized: bool = False
@@ -229,6 +234,7 @@ class RoiManager:
             self._activity = np.zeros(h, dtype=np.int32)
             self._ref_gray = None
             self._pairs = 0
+            self._motion_pairs = 0
 
         gray = to_gray(frame)
         gray = cv2.resize(gray, (self._compute_width, h),
@@ -237,6 +243,7 @@ class RoiManager:
             diff = np.abs(gray - self._ref_gray).mean(axis=1)
             self._pairs += 1
             if float(diff.mean()) >= self._noise_floor:
+                self._motion_pairs += 1
                 self._activity += (diff >= self._noise_floor).astype(np.int32)
         self._ref_gray = gray
 
@@ -252,9 +259,44 @@ class RoiManager:
         """
         self._finalized = True
         margin_box = self._margin_box()
-        if not self._adaptive or self._pairs < 10:
+        if not self._adaptive:
+            # 显式关闭自适应: 结构法也不启用, 恒用配置margin
+            self._roi_box = margin_box
+            return margin_box
+        if self._pairs < 10:
             return self._fallback_box(margin_box, "预热数据不足")
+        box = self._solve_box()
+        if box is None:
+            h = self._activity.shape[0] if self._activity is not None else 0
+            self._logger.log(
+                "roi_manager", "adaptive",
+                f"内容带过小, 改用结构法 / Band too small, try structural",
+                extra={"frame_h": int(h), "pairs": self._pairs})
+            return self._fallback_box(margin_box, "时序活动带过小")
+        self._roi_box = box
+        ratio = self._activity.astype(np.float32) / self._pairs
+        self._logger.log(
+            "roi_manager", "adaptive",
+            f"自适应ROI: {box} (pairs={self._pairs}, "
+            f"ratio_p50={float(np.median(ratio)):.3f}, "
+            f"ratio_max={float(ratio.max()):.3f})",
+            extra={"roi": list(box),
+                   "band_top": int(box[1]),
+                   "band_bottom": int(box[1] + box[3]),
+                   "pairs": self._pairs,
+                   "ratio_p50": round(float(np.median(ratio)), 3),
+                   "ratio_max": round(float(ratio.max()), 3)})
+        return box
 
+    def _solve_box(self) -> Optional[Tuple[int, int, int, int]]:
+        """由当前累计活动率求解内容区(**纯函数**, 不改变 ROI/最终化状态)。
+
+        预扫描需要反复"试算"以判断视口是否已收敛(见 `prescan_ready`), 故把
+        求解逻辑从 `finalize` 中拆出来。返回 None 表示时序证据不可信。
+        """
+        if (not self._adaptive or self._pairs < 10
+                or self._activity is None):
+            return None
         h = self._activity.shape[0]
         ratio = self._activity.astype(np.float32) / self._pairs
 
@@ -270,50 +312,42 @@ class RoiManager:
         thr = self._ratio_min
         if r_max > 0 and thr > 0.35 * r_max:
             thr = max(0.35 * r_max, 0.004)
-        active = smooth >= thr
         # 桥接小缺口: 视口内个别行(整行被宽气泡占满/恰好无内容经过)可能不活跃
-        active = self._close_gaps(active, 24)
-
-        # 最长连续活跃带
-        best_start, best_len = 0, 0
-        cur_start: Optional[int] = None
-        for i, a in enumerate(active):
-            if a:
-                if cur_start is None:
-                    cur_start = i
-            elif cur_start is not None:
-                if i - cur_start > best_len:
-                    best_start, best_len = cur_start, i - cur_start
-                cur_start = None
-        if cur_start is not None and h - cur_start > best_len:
-            best_start, best_len = cur_start, h - cur_start
-
-        # 内容带过小 → 时序法不可信(如开头长时间静止的录屏), 改用单帧结构法
+        active = self._close_gaps(smooth >= thr, 24)
+        best_start, best_len = self._longest_run(active)
+        # 内容带过小 → 时序法不可信(如开头长时间静止的录屏)
         if best_len < self._min_content_ratio * h:
-            self._logger.log(
-                "roi_manager", "adaptive",
-                f"内容带过小({best_len}/{h}), 改用结构法 / Band too small, "
-                f"try structural",
-                extra={"best_len": int(best_len), "frame_h": int(h),
-                       "pairs": self._pairs})
-            return self._fallback_box(margin_box, "时序活动带过小")
-
+            return None
         top = max(0, best_start - self._pad_rows)
         bottom = min(h, best_start + best_len + self._pad_rows)
-        x, _, w, _ = margin_box
-        box = (x, top, w, bottom - top)
-        self._roi_box = box
-        self._logger.log(
-            "roi_manager", "adaptive",
-            f"自适应ROI: {box} (内容带 {best_start}~{best_start + best_len}, "
-            f"pairs={self._pairs}, ratio_p50={float(np.median(ratio)):.3f}, "
-            f"ratio_max={float(ratio.max()):.3f})",
-            extra={"roi": list(box), "band_top": int(best_start),
-                   "band_bottom": int(best_start + best_len),
-                   "pairs": self._pairs,
-                   "ratio_p50": round(float(np.median(ratio)), 3),
-                   "ratio_max": round(float(ratio.max()), 3)})
-        return box
+        x, _, w, _ = self._margin_box()
+        return (x, top, w, bottom - top)
+
+    def probe_box(self) -> Optional[Tuple[int, int, int, int]]:
+        """“若此刻定稿”的 ROI(供预扫描收敛判断), 不改变状态。"""
+        return self._solve_box()
+
+    def prescan_ready(self, prev_probe=None):
+        """预扫描能否提前结束 / whether the ROI prescan can stop early.
+
+        返回 (ready, reason, probe)。判据:
+          * 已累计足够帧对, 且**真正有画面的帧对**也足够多(否则活动率还是噪声);
+          * 时序解算出的 ROI 与上次探测一致(±容差) → 视口已收敛。
+        注意不能"无运动就停": 录屏开头常常静止数十秒才开始滚动(实测 v1 首次
+        滚动在 30s), 提前停会把 ROI 交给结构法/margin, 反而裁错。
+        """
+        if not self._adaptive or self._pairs < self._prescan_min_pairs:
+            return False, "", None
+        if self._motion_pairs < self._prescan_min_motion_pairs:
+            return False, "", None
+        box = self._solve_box()
+        if box is None:
+            return False, "", None
+        if prev_probe is not None and all(
+                abs(int(a) - int(b)) <= self._prescan_stable_tol
+                for a, b in zip(box, prev_probe)):
+            return True, f"ROI已收敛({self._pairs}对/{self._motion_pairs}动)", box
+        return False, "", box
 
     def validate_roi(self, frame: np.ndarray, current_time: float) -> bool:
         """

@@ -124,7 +124,7 @@ _UI_DIVIDER_BAND_LO = 15     # 带下界: strip_h 之下偏移
 _UI_DIVIDER_BAND_HI = 115    # 带上界: strip_h 之下偏移
 # 尾随聊天时间戳: OCR 常把消息与相邻时间戳粘成一行("对啊23:47"/"我没有切换23:40.11"),
 # 时间戳是界面标记, 剥离后才是消息正文。
-_TRAILING_STAMP_RE = re.compile(r"\d{1,2}:\d{2}(?:\.\d+)?\s*√?\s*$")
+_TRAILING_STAMP_RE = re.compile(r"\d{1,2}:\d{2}(?:\.\d+)?\s*[√✓Vv]?\s*$")
 # 语音气泡时长标签(如 "5\" ((" / ") 4\"" / "18\" (" / "4° ("):
 # 语音消息气泡渲染"时长 + 播放图标", OCR 常把图标读成引号/括号/度号, 得到
 # 一串"数字 + 引号/括号"的伪文本。它是界面标记(气泡元信息)而非消息正文。
@@ -254,12 +254,14 @@ class ExtractionPipeline:
 
         # 初始化各模块
         self._roi_manager = RoiManager(config.roi, self._logger)
-        # ROI 整片预扫描(见 _prescan_roi): 预热期常整屏静止, 只靠预热帧定不出视口
+        # ROI 前缀预扫描(见 _prescan_roi): 预热期常整屏静止, 只靠预热帧定不出
+        # 视口; 但也不必解码整段视频 —— 证据够用(ROI 收敛/确定无活动)即停。
         self._roi_prescan_enabled: bool = bool(config.roi.get("prescan", True))
         self._roi_prescan_interval: float = float(
             config.roi.get("prescan_interval_s", 0.25))
-        self._roi_prescan_max_frames: int = int(
-            config.roi.get("prescan_max_frames", 480))
+        # 兜底解码上限(秒): 防个别"很晚才滚动"的录屏拖长启动; 0=不限制
+        self._roi_prescan_max_decode_s: float = float(
+            config.roi.get("prescan_max_decode_s", 60.0))
         self._roi_prescanned: bool = False
         self._blur_detector = BlurDetector(config.blur, self._logger)
         self._visual_dedup = VisualDedup(config.visual_dedup, self._logger)
@@ -1118,11 +1120,16 @@ class ExtractionPipeline:
     def _prescan_roi(self, video_path: str,
                      margin_box: Tuple[int, int, int, int]
                      ) -> Tuple[int, int, int, int]:
-        """整片低帧率预扫描, 累计行活动率后定稿 ROI(见 run() 中的说明)。
+        """**前缀**低帧率预扫描, 累计行活动率后定稿 ROI。
 
-        只做解码 + 160 宽灰度行差分, 不触发 OCR/检测, 代价远低于正式处理;
-        帧数上限 `roi_prescan_max_frames` 防止长视频拖慢启动(超出则自动放稀)。
-        返回定稿后的 ROI 框; 预扫描不可用时返回传入的 margin 基准框。
+        与"整片扫一遍"的区别: 证据够用就停, 不解码整段视频 —— 长视频的重复
+        解码正是要避免的开销。停止条件(见 `RoiManager.prescan_ready`):
+          ① 时序解算出的 ROI 已收敛(通常发生在第一次滚动后几秒内);
+          ② 兜底: 最多解码 `prescan_max_decode_s` 秒, 防"很晚才滚动"的录屏。
+        注意**不能"无运动就停"**: 录屏开头常常静止数十秒才开始滚动(实测 v1
+        首次滚动在 30s), 那样会把 ROI 交给结构法/margin 而裁错。
+        非采样帧用 grab() 跳过(仅省 BGR 转换与拷贝, 解码本身省不掉)。
+        预扫描不可用时返回传入的 margin 基准框。
         """
         import cv2 as _cv2
 
@@ -1131,6 +1138,7 @@ class ExtractionPipeline:
             self._logger.log("pipeline", "warning",
                              f"ROI预扫描无法打开视频, 沿用首帧ROI: {margin_box}")
             return margin_box
+        stop_reason = "扫描到片尾"
         try:
             fps = float(cap.get(_cv2.CAP_PROP_FPS) or 0.0)
             total = int(cap.get(_cv2.CAP_PROP_FRAME_COUNT) or 0)
@@ -1140,18 +1148,38 @@ class ExtractionPipeline:
                 return margin_box
             step_s = max(self._roi_prescan_interval, 1.0 / fps)
             step = max(1, int(round(step_s * fps)))
-            if total // step > self._roi_prescan_max_frames:
-                step = max(1, total // self._roi_prescan_max_frames)
+            # 约每秒探测一次收敛
+            check_every = max(1, int(round(1.0 / step_s)))
+            max_decode = (int(round(self._roi_prescan_max_decode_s * fps))
+                          if self._roi_prescan_max_decode_s > 0 else 0)
             idx = 0
             fed = 0
+            prev_probe = None
             while True:
+                if idx % step != 0:
+                    if not cap.grab():
+                        break
+                    idx += 1
+                    continue
                 ok, frame = cap.read()
                 if not ok:
                     break
-                if idx % step == 0:
-                    self._roi_manager.feed_frame(frame)
-                    fed += 1
+                self._roi_manager.feed_frame(frame)
+                fed += 1
                 idx += 1
+                if max_decode and idx >= max_decode:
+                    stop_reason = (f"达到预扫描解码上限 "
+                                   f"{self._roi_prescan_max_decode_s:g}s")
+                    break
+                if fed % check_every:
+                    continue
+                ready, reason, probe = self._roi_manager.prescan_ready(
+                    prev_probe)
+                if probe is not None:
+                    prev_probe = probe
+                if ready:
+                    stop_reason = reason
+                    break
         finally:
             cap.release()
         if fed < 12:
@@ -1161,7 +1189,8 @@ class ExtractionPipeline:
         box = self._roi_manager.finalize()
         self._roi_prescanned = True
         self._logger.log("pipeline", "roi_prescan",
-                         f"ROI预扫描完成({fed}帧): {margin_box} -> {box}")
+                         f"ROI预扫描完成({fed}帧, {stop_reason}): "
+                         f"{margin_box} -> {box}")
         return box
 
     def _init_frames_dir(self, video_path: str) -> None:
