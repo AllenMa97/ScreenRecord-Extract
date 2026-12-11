@@ -886,7 +886,7 @@ def drop_text_bubbles(vision_events: List[VoiceEvent],
     def _probe_is_text(gate_box, anchor_t: float,
                        pad: float, has_label_hint: bool = False) -> bool:
         """判"这只观测框里是不是正文": 时间窗口 + 位置/覆盖度(见模块 docstring)。"""
-        ax, _, aw, ah = gate_box
+        _, _, aw, ah = gate_box
         t0, t1 = anchor_t - pad, anchor_t + pad
         gate_geo = _geo(gate_box, anchor_t)
         lo = bisect.bisect_left(ts_sorted, t0)
@@ -903,16 +903,9 @@ def drop_text_bubbles(vision_events: List[VoiceEvent],
                 break
             if not (h.text or "").strip():
                 continue
-            h_geo = _geo(h.box, h.timestamp)
-            ty = h_geo[1] + h_geo[3] / 2.0
-            hx1, hx2 = h_geo[0], h_geo[0] + h_geo[2]
-            hov = max(0.0, min(hx2, gate_geo[0] + aw)
-                      - max(hx1, gate_geo[0])) / max(1.0, aw)
-            if (gate_geo[1] <= ty <= gate_geo[1] + ah
-                    and hov >= 0.5 and not has_label):
-                return True
             if h.side and h.side != ev.side:
                 continue
+            h_geo = _geo(h.box, h.timestamp)
             if not _center_within(h_geo, gate_geo):
                 continue
             inter = _overlap_area(gate_geo, h_geo)

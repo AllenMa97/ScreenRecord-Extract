@@ -150,6 +150,9 @@ def transcribe_media(
                 f.write(asr_client.pcm_to_wav(samples, sr))
         except OSError as e:
             logger.warning("PCM缓存写入失败(逐条语音将回退二次解码): %s", e)
+    if not samples.any():
+        return TranscriptResult(source=base, duration=duration, has_audio=True,
+                                reason="PCM 全静音")
     vk = dict(vad_kwargs or {})
     max_bytes = max_request_bytes or getattr(asr_client, "max_request_bytes", None)
     try:

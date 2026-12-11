@@ -692,7 +692,8 @@ def pair_voice_events(events: List[VoiceEvent],
                       max_match_gap_s: float = 1.5,
                       order_align: str = "auto",
                       scroll_curve: Optional[List[Tuple[float, float]]] = None,
-                      order_bubbles: Optional[List[VoiceEvent]] = None
+                      order_bubbles: Optional[List[VoiceEvent]] = None,
+                      playback_evidence: Optional[Dict[int, VoiceEvent]] = None
                       ) -> List[dict]:
     """把每个语音气泡事件匹配到音频转写段(一条语音簇)。
 
@@ -707,6 +708,40 @@ def pair_voice_events(events: List[VoiceEvent],
     order_align: "auto"(默认, 命中静态叠加场景才改走顺序对齐) / "on" / "off"。
     """
     segs = _text_segments(segments)
+    if order_align == "auto" and playback_evidence is not None:
+        # Playbacks and message anchors are separate. Several playback
+        # segments can refer to the same bubble after stopping or replaying.
+        anchored = set()
+        out = []
+        for idx, seg in enumerate(segs):
+            ev = playback_evidence.get(idx)
+            t, y = _bubble_anchor(ev)
+            if ev is not None:
+                anchored.add(id(ev))
+            out.append({
+                "timestamp": seg.start, "end_time": seg.end,
+                "side": ev.side if ev is not None else None,
+                "confidence": ev.confidence if ev is not None else 0.0,
+                "source": ev.source if ev is not None else "audio",
+                "duration": "", "audio_duration": ev.audio_duration if ev else None,
+                "text": seg.text, "matched": ev is not None, "consumed_ids": [idx],
+                "bubble_timestamp": t, "bubble_y": y,
+                "pairing_evidence": "playback_transition" if ev else "unresolved",
+                "message_anchor": ({"timestamp": t, "y": y} if ev else None),
+            })
+        # Without usable ASR, retain the existing visual events and their
+        # duration labels. The ordered candidates are only for pairing.
+        visible_events = (order_bubbles or events) if segs else events
+        for ev in visible_events:
+            if id(ev) in anchored:
+                continue
+            t, y = _bubble_anchor(ev)
+            out.append({"timestamp": ev.timestamp, "end_time": ev.end_time,
+                        "side": ev.side, "confidence": ev.confidence,
+                        "source": ev.source, "duration": ev.matched_text,
+                        "audio_duration": ev.audio_duration, "text": "", "matched": False,
+                        "consumed_ids": [], "bubble_timestamp": t, "bubble_y": y})
+        return sorted(out, key=lambda item: item["timestamp"])
     if order_align == "on" or (order_align == "auto"
                                and _looks_static_overlay(events, segs)):
         return pair_voice_events_by_order(events, segments, scroll_curve,
@@ -1131,7 +1166,8 @@ def merge_into_result(result: dict, transcript: TranscriptResult,
                       order_align: str = "auto",
                       visual_lines: Optional[List[dict]] = None,
                       scroll_curve: Optional[List[Tuple[float, float]]] = None,
-                      order_bubbles: Optional[List[VoiceEvent]] = None
+                      order_bubbles: Optional[List[VoiceEvent]] = None,
+                      playback_evidence: Optional[Dict[int, VoiceEvent]] = None
                       ) -> dict:
     """把音频转写 + 语音气泡配对写入 result dict 并注入聊天段落。
 
@@ -1156,7 +1192,8 @@ def merge_into_result(result: dict, transcript: TranscriptResult,
     paired = pair_voice_events(events, transcript.segments, max_match_gap_s,
                                order_align=order_align,
                                scroll_curve=scroll_curve,
-                               order_bubbles=order_bubbles)
+                               order_bubbles=order_bubbles,
+                               playback_evidence=playback_evidence)
     result["voice_events"] = paired
 
     matched = [p for p in paired if p["matched"]]
