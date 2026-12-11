@@ -96,6 +96,9 @@ def gt_optional_texts(msgs: List[dict]) -> List[str]:
     for g in msgs:
         if g.get("quote_text"):
             out.append(g["quote_text"])
+        if g.get("sender_name"):
+            # 群聊昵称: 屏上可见但属于 UI, 被 OCR 带出不算幻觉
+            out.append(g["sender_name"])
         if g["kind"] in ("transfer", "redpacket") and g.get("screen_text"):
             out.append(g["screen_text"])
         if g["kind"] == "merged" and g.get("screen_text"):

@@ -1,0 +1,233 @@
+{
+  "e": {
+    "id": "dark_wechat",
+    "note": "深色模式微信风: 深灰底/墨绿发送泡/浅色字, 自绘深色 chrome",
+    "geometry": {
+      "top_chrome_h": 96, "bottom_chrome_y": 880, "view_top": 96, "view_bottom": 880, "view_h": 784,
+      "avatar": 44, "avatar_x_recv": 12, "avatar_x_sent": 375, "avatar_y_off": 0,
+      "recv_body_x0": 68, "sent_body_x1": 365, "tail_w": 5, "bubble_radius": 8,
+      "bubble_max_w": 297, "pad_x": 14, "pad_v": 10, "line_h": 23, "font_size": 18,
+      "msg_gap": 13, "sys_pad_top": 22, "sys_pad_bottom": 15, "sys_font_size": 12,
+      "voice_pad": 10, "voice_icon_w": 17, "voice_icon_h": 22, "voice_text_gap": 10
+    },
+    "colors": {
+      "bg": [17, 17, 17], "recv": [44, 44, 44], "sent": [45, 88, 66],
+      "text": [232, 232, 232], "sent_text": [240, 240, 240], "sys": [120, 120, 120],
+      "quote_bg": [58, 58, 58], "quote_text": [170, 170, 170],
+      "transfer": [200, 120, 40], "redpacket": [210, 70, 70], "card_text": [255, 255, 255],
+      "unread_dot": [250, 81, 81]
+    },
+    "chrome": {"style": "wechat", "dark": 1, "title": "骑手小张", "placeholder": "发消息"},
+    "show_avatar": "both", "avatar_shape": "square", "avatar_radius": 8,
+    "avatar_palette": {"A": [[70, 120, 200], "我"], "B": [[230, 140, 60], "骑"]}
+  },
+  "f": {
+    "id": "group_nickname",
+    "note": "微信群聊: 三个收侧发送者, 昵称在气泡上方, 方形彩色头像",
+    "geometry": {
+      "top_chrome_h": 96, "bottom_chrome_y": 880, "view_top": 96, "view_bottom": 880, "view_h": 784,
+      "avatar": 40, "avatar_x_recv": 14, "avatar_x_sent": 376, "avatar_y_off": 0,
+      "recv_body_x0": 68, "sent_body_x1": 364, "tail_w": 5, "bubble_radius": 8,
+      "bubble_max_w": 288, "pad_x": 14, "pad_v": 10, "line_h": 23, "font_size": 18,
+      "msg_gap": 10, "sys_pad_top": 20, "sys_pad_bottom": 14, "sys_font_size": 12,
+      "voice_pad": 10, "voice_icon_w": 17, "voice_icon_h": 22, "voice_text_gap": 10,
+      "nick_h": 21, "nick_font": 13
+    },
+    "colors": {
+      "bg": [237, 237, 237], "recv": [255, 255, 255], "sent": [149, 236, 105],
+      "text": [17, 17, 17], "sent_text": [17, 17, 17], "sys": [160, 160, 160],
+      "quote_bg": [240, 240, 240], "quote_text": [120, 120, 120],
+      "transfer": [250, 157, 59], "redpacket": [250, 81, 81], "card_text": [255, 255, 255],
+      "unread_dot": [250, 81, 81]
+    },
+    "chrome": {"style": "wechat", "dark": 0, "title": "幸福里 3号楼装修群(4)", "placeholder": "发消息"},
+    "show_avatar": "both", "avatar_shape": "square", "avatar_radius": 6,
+    "avatar_palette": {
+      "A": [[90, 150, 220], "我"], "B": [[232, 146, 64], "张"],
+      "C": [[168, 96, 176], "王"], "D": [[72, 168, 140], "刘"]
+    },
+    "nickname": 1,
+    "nick_colors": {"B": [106, 122, 156], "C": [150, 96, 160], "D": [86, 150, 120]}
+  },
+  "g": {
+    "id": "sms_flat",
+    "note": "系统短信风: 无气泡全宽文本, 发侧右对齐, 无头像",
+    "geometry": {
+      "top_chrome_h": 96, "bottom_chrome_y": 880, "view_top": 96, "view_bottom": 880, "view_h": 784,
+      "avatar": 0, "recv_body_x0": 24, "sent_body_x1": 408, "tail_w": 0, "bubble_radius": 0,
+      "bubble_max_w": 384, "pad_x": 0, "pad_v": 3, "line_h": 25, "font_size": 17,
+      "msg_gap": 16, "sys_pad_top": 24, "sys_pad_bottom": 16, "sys_font_size": 13,
+      "voice_pad": 10, "voice_icon_w": 17, "voice_icon_h": 22, "voice_text_gap": 10,
+      "bubble_style": "none"
+    },
+    "colors": {
+      "bg": [255, 255, 255], "recv": [255, 255, 255], "sent": [255, 255, 255],
+      "text": [25, 25, 25], "sent_text": [25, 25, 25], "sys": [150, 150, 150],
+      "quote_bg": [240, 240, 240], "quote_text": [120, 120, 120],
+      "transfer": [250, 157, 59], "redpacket": [250, 81, 81], "card_text": [255, 255, 255],
+      "unread_dot": [250, 81, 81]
+    },
+    "chrome": {"style": "sms", "dark": 0, "title": "10086", "placeholder": "短信"},
+    "show_avatar": "none"
+  },
+  "h": {
+    "id": "imessage",
+    "note": "iOS iMessage 风: 蓝/灰气泡带尾巴, 无头像, 居中联系人名",
+    "geometry": {
+      "top_chrome_h": 98, "bottom_chrome_y": 878, "view_top": 98, "view_bottom": 878, "view_h": 780,
+      "avatar": 0, "recv_body_x0": 22, "sent_body_x1": 410, "tail_w": 6, "bubble_radius": 18,
+      "bubble_max_w": 300, "pad_x": 12, "pad_v": 8, "line_h": 24, "font_size": 17,
+      "msg_gap": 5, "sys_pad_top": 18, "sys_pad_bottom": 12, "sys_font_size": 12,
+      "voice_pad": 12, "voice_icon_w": 17, "voice_icon_h": 22, "voice_text_gap": 8
+    },
+    "colors": {
+      "bg": [255, 255, 255], "recv": [229, 229, 234], "sent": [11, 147, 246],
+      "text": [0, 0, 0], "sent_text": [255, 255, 255], "sys": [142, 142, 147],
+      "quote_bg": [240, 240, 245], "quote_text": [120, 120, 125],
+      "transfer": [250, 157, 59], "redpacket": [250, 81, 81], "card_text": [255, 255, 255],
+      "unread_dot": [250, 81, 81]
+    },
+    "chrome": {"style": "imessage", "dark": 0, "title": "李工", "placeholder": "iMessage"},
+    "show_avatar": "none"
+  },
+  "i": {
+    "id": "telegram",
+    "note": "Telegram 风: 浅蓝底/左侧圆头像/气泡内右下时间+双勾",
+    "geometry": {
+      "top_chrome_h": 100, "bottom_chrome_y": 880, "view_top": 100, "view_bottom": 880, "view_h": 780,
+      "avatar": 40, "avatar_x_recv": 12, "avatar_x_sent": 380, "avatar_y_off": 0, "avatar_radius": 20,
+      "recv_body_x0": 66, "sent_body_x1": 366, "tail_w": 4, "bubble_radius": 12,
+      "bubble_max_w": 298, "pad_x": 12, "pad_v": 9, "line_h": 24, "font_size": 17,
+      "msg_gap": 8, "sys_pad_top": 18, "sys_pad_bottom": 12, "sys_font_size": 12,
+      "voice_pad": 12, "voice_icon_w": 17, "voice_icon_h": 22, "voice_text_gap": 8,
+      "bubble_ts": 1, "ts_h": 22, "ts_font": 13
+    },
+    "colors": {
+      "bg": [223, 236, 242], "recv": [255, 255, 255], "sent": [220, 248, 198],
+      "text": [30, 30, 30], "sent_text": [30, 30, 30], "sys": [140, 140, 140],
+      "quote_bg": [240, 244, 246], "quote_text": [130, 140, 145],
+      "transfer": [250, 157, 59], "redpacket": [250, 81, 81], "card_text": [255, 255, 255],
+      "unread_dot": [250, 81, 81],
+      "ts_recv": [130, 160, 160], "ts_sent": [90, 160, 100], "check": [76, 175, 80]
+    },
+    "chrome": {"style": "telegram", "dark": 0, "title": "Alex Chen", "subtitle": "online", "accent": [81, 125, 162], "placeholder": "Message"},
+    "show_avatar": "recv", "avatar_shape": "circle",
+    "avatar_palette": {"B": [[90, 160, 220], "A"]}
+  },
+  "j": {
+    "id": "xiaohongshu_dm",
+    "note": "小红书私信风: 无头像/左白右红大圆角气泡",
+    "geometry": {
+      "top_chrome_h": 96, "bottom_chrome_y": 880, "view_top": 96, "view_bottom": 880, "view_h": 784,
+      "avatar": 0, "recv_body_x0": 24, "sent_body_x1": 408, "tail_w": 0, "bubble_radius": 16,
+      "bubble_max_w": 300, "pad_x": 14, "pad_v": 9, "line_h": 24, "font_size": 17,
+      "msg_gap": 10, "sys_pad_top": 18, "sys_pad_bottom": 12, "sys_font_size": 12,
+      "voice_pad": 12, "voice_icon_w": 17, "voice_icon_h": 22, "voice_text_gap": 8
+    },
+    "colors": {
+      "bg": [247, 247, 247], "recv": [255, 255, 255], "sent": [255, 36, 66],
+      "text": [51, 51, 51], "sent_text": [255, 255, 255], "sys": [153, 153, 153],
+      "quote_bg": [244, 244, 244], "quote_text": [150, 150, 150],
+      "transfer": [250, 157, 59], "redpacket": [255, 36, 66], "card_text": [255, 255, 255],
+      "unread_dot": [255, 36, 66]
+    },
+    "chrome": {"style": "xhs", "dark": 0, "title": "小鹿的闲置", "placeholder": "发消息…"},
+    "show_avatar": "none"
+  },
+  "k": {
+    "id": "dingtalk_work",
+    "note": "企业 IM 风: 直角卡片泡/蓝色发侧/群昵称/方形头像",
+    "geometry": {
+      "top_chrome_h": 100, "bottom_chrome_y": 878, "view_top": 100, "view_bottom": 878, "view_h": 778,
+      "avatar": 40, "avatar_x_recv": 12, "avatar_x_sent": 376, "avatar_y_off": 0,
+      "recv_body_x0": 66, "sent_body_x1": 366, "tail_w": 0, "bubble_radius": 6,
+      "bubble_max_w": 296, "pad_x": 14, "pad_v": 10, "line_h": 24, "font_size": 17,
+      "msg_gap": 12, "sys_pad_top": 18, "sys_pad_bottom": 12, "sys_font_size": 12,
+      "voice_pad": 12, "voice_icon_w": 17, "voice_icon_h": 22, "voice_text_gap": 8,
+      "nick_h": 21, "nick_font": 13
+    },
+    "colors": {
+      "bg": [245, 246, 247], "recv": [255, 255, 255], "sent": [50, 150, 250],
+      "text": [23, 23, 23], "sent_text": [255, 255, 255], "sys": [150, 150, 150],
+      "quote_bg": [240, 242, 245], "quote_text": [130, 135, 140],
+      "transfer": [250, 157, 59], "redpacket": [250, 81, 81], "card_text": [255, 255, 255],
+      "unread_dot": [250, 81, 81]
+    },
+    "chrome": {"style": "dingtalk", "dark": 0, "title": "项目交付群(6)", "accent": [0, 137, 255], "placeholder": "输入消息"},
+    "show_avatar": "both", "avatar_shape": "square", "avatar_radius": 6,
+    "avatar_palette": {
+      "A": [[72, 140, 240], "我"], "B": [[240, 150, 70], "陈"], "C": [[120, 180, 120], "李"]
+    },
+    "nickname": 1,
+    "nick_colors": {"B": [90, 110, 140], "C": [80, 140, 100]}
+  },
+  "l": {
+    "id": "photo_wallpaper",
+    "note": "复杂照片壁纸: 高噪点背景 + 实色气泡, 压气泡分割与 OCR 对比度",
+    "geometry": {
+      "top_chrome_h": 96, "bottom_chrome_y": 880, "view_top": 96, "view_bottom": 880, "view_h": 784,
+      "avatar": 44, "avatar_x_recv": 12, "avatar_x_sent": 375, "avatar_y_off": 0,
+      "recv_body_x0": 68, "sent_body_x1": 365, "tail_w": 5, "bubble_radius": 8,
+      "bubble_max_w": 297, "pad_x": 14, "pad_v": 10, "line_h": 23, "font_size": 18,
+      "msg_gap": 13, "sys_pad_top": 22, "sys_pad_bottom": 15, "sys_font_size": 12,
+      "voice_pad": 10, "voice_icon_w": 17, "voice_icon_h": 22, "voice_text_gap": 10
+    },
+    "colors": {
+      "bg": [240, 240, 240], "recv": [252, 252, 252], "sent": [149, 236, 105],
+      "text": [17, 17, 17], "sent_text": [17, 17, 17], "sys": [160, 160, 160],
+      "quote_bg": [240, 240, 240], "quote_text": [120, 120, 120],
+      "transfer": [250, 157, 59], "redpacket": [250, 81, 81], "card_text": [255, 255, 255],
+      "unread_dot": [250, 81, 81]
+    },
+    "chrome": {"style": "wechat", "dark": 0, "title": "阿May", "placeholder": "发消息"},
+    "show_avatar": "both", "avatar_shape": "square", "avatar_radius": 8,
+    "avatar_palette": {"A": [[80, 150, 220], "我"], "B": [[220, 130, 150], "M"]},
+    "wallpaper_gen": "photo"
+  },
+  "m": {
+    "id": "english_chat",
+    "note": "WhatsApp 风英文对话: 米色底/浅绿发侧/英文 TTS + 一条中英混排",
+    "geometry": {
+      "top_chrome_h": 98, "bottom_chrome_y": 878, "view_top": 98, "view_bottom": 878, "view_h": 780,
+      "avatar": 0, "recv_body_x0": 24, "sent_body_x1": 408, "tail_w": 5, "bubble_radius": 8,
+      "bubble_max_w": 310, "pad_x": 12, "pad_v": 8, "line_h": 24, "font_size": 17,
+      "msg_gap": 6, "sys_pad_top": 18, "sys_pad_bottom": 12, "sys_font_size": 12,
+      "voice_pad": 12, "voice_icon_w": 17, "voice_icon_h": 22, "voice_text_gap": 8
+    },
+    "colors": {
+      "bg": [236, 229, 221], "recv": [255, 255, 255], "sent": [220, 248, 198],
+      "text": [17, 27, 33], "sent_text": [17, 27, 33], "sys": [120, 120, 120],
+      "quote_bg": [240, 240, 240], "quote_text": [120, 120, 120],
+      "transfer": [250, 157, 59], "redpacket": [250, 81, 81], "card_text": [255, 255, 255],
+      "unread_dot": [250, 81, 81]
+    },
+    "chrome": {"style": "whatsapp", "dark": 0, "title": "Delivery Team", "accent": [7, 94, 84], "placeholder": "Message"},
+    "show_avatar": "none",
+    "voices": {"A": "en-US-GuyNeural", "B": "en-US-AriaNeural"}
+  },
+  "n": {
+    "id": "tablet_landscape",
+    "note": "平板横屏 960x432: 左侧联系人栏(无文字装饰) + 右侧聊天列, 检验分辨率/布局泛化",
+    "geometry": {
+      "width": 960, "height": 432,
+      "top_chrome_h": 56, "bottom_chrome_y": 388, "view_top": 56, "view_bottom": 388, "view_h": 332,
+      "avatar": 36, "avatar_x_recv": 352, "avatar_x_sent": 900, "avatar_y_off": 0,
+      "recv_body_x0": 400, "sent_body_x1": 936, "tail_w": 4, "bubble_radius": 10,
+      "bubble_max_w": 470, "pad_x": 14, "pad_v": 8, "line_h": 23, "font_size": 17,
+      "msg_gap": 9, "sys_pad_top": 14, "sys_pad_bottom": 10, "sys_font_size": 12,
+      "voice_pad": 10, "voice_icon_w": 15, "voice_icon_h": 20, "voice_text_gap": 8,
+      "sidebar_w": 336
+    },
+    "colors": {
+      "bg": [245, 246, 248], "recv": [255, 255, 255], "sent": [75, 131, 255],
+      "text": [30, 30, 30], "sent_text": [255, 255, 255], "sys": [150, 150, 150],
+      "quote_bg": [238, 241, 245], "quote_text": [130, 135, 140],
+      "transfer": [250, 157, 59], "redpacket": [250, 81, 81], "card_text": [255, 255, 255],
+      "unread_dot": [250, 81, 81]
+    },
+    "voice_width_anchors": [[1, 120], [3, 150], [6, 190], [10, 230], [20, 280], [60, 360]],
+    "chrome": {"style": "tablet", "dark": 0, "title": "产品讨论组", "accent": [245, 246, 248], "placeholder": "输入消息"},
+    "show_avatar": "recv", "avatar_shape": "circle", "sidebar": 1,
+    "avatar_palette": {"B": [[90, 160, 220], "B"]}
+  }
+}

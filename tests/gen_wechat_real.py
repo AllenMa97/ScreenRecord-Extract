@@ -38,7 +38,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import av
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -60,6 +60,12 @@ VIEW_PAD = 30                      # 滚动时给气泡上下留的余量
 
 # 实测几何/配色(与 harvest_real_ui.py 的 assets.json 一致, 这里再读一份避免漂移)
 GEO = json.loads((ASSETS / "assets.json").read_text(encoding="utf-8"))
+# 手写主题(深色/群聊/无气泡/iMessage/Telegram/小红书/钉钉/照片壁纸/英文/横屏):
+# 单独存一个文件, 避免 harvest 重跑 assets.json 时被覆盖
+_EXTRA = ASSETS / "themes_extra.json"
+if _EXTRA.exists():
+    GEO.setdefault("themes", {}).update(
+        json.loads(_EXTRA.read_text(encoding="utf-8")))
 G = GEO["geometry"]
 COL = GEO["colors"]
 VIEW_TOP = G["view_top"]
@@ -78,13 +84,15 @@ def apply_theme(theme: str) -> None:
     的几何/配色/语音样式/壁纸全部来自 assets.json, 不在这里硬编码。
     """
     global G, COL, VIEW_TOP, VIEW_BOTTOM, VIEW_H, TOP_CHROME_H, BOTTOM_CHROME_Y
-    global THEME, VOICE_ANCHORS
+    global THEME, VOICE_ANCHORS, W, H
     th = GEO.get("themes", {}).get(theme) or {}
     g = dict(GEO["geometry"])
     g.update(th.get("geometry", {}))
     c = dict(GEO["colors"])
     c.update(th.get("colors", {}))
     G, COL = g, c
+    # 画布尺寸可按主题覆盖(横屏/平板主题), 缺省仍是 432x960
+    W, H = int(g.get("width", 432)), int(g.get("height", 960))
     VIEW_TOP, VIEW_BOTTOM = g["view_top"], g["view_bottom"]
     VIEW_H = g["view_h"]
     TOP_CHROME_H, BOTTOM_CHROME_Y = g["top_chrome_h"], g["bottom_chrome_y"]
@@ -180,6 +188,126 @@ def make_sticker(size: int = 96) -> Image.Image:
     return img.resize((size, size), Image.LANCZOS)
 
 
+def gen_avatar(letter: str, color: Sequence[int], size: int,
+               shape: str = "square", radius: int = 8) -> Image.Image:
+    """程序生成的占位头像(彩色底 + 姓名首字), 不依赖真实裁图。"""
+    ss = 4
+    s = size * ss
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    if shape == "circle":
+        d.ellipse([0, 0, s - 1, s - 1], fill=tuple(color) + (255,))
+    else:
+        d.rounded_rectangle([0, 0, s - 1, s - 1], radius=radius * ss,
+                            fill=tuple(color) + (255,))
+    f = load_font(int(s * 0.50), 600)
+    d.text((s / 2.0, s / 2.0 + 1), letter, font=f, fill=(255, 255, 255, 255),
+           anchor="mm")
+    return img.resize((size, size), Image.LANCZOS)
+
+
+def make_wallpaper(w: int, h: int, seed: int = 5) -> Image.Image:
+    """程序生成的"照片"壁纸: 大色块 + 强噪点 + 模糊, 用来压气泡分割与 OCR 对比度。"""
+    rng = np.random.RandomState(seed)
+    yy = np.linspace(0, 1, h)[:, None, None]
+    top = np.array([38, 52, 78], dtype=np.float32)
+    bot = np.array([196, 150, 110], dtype=np.float32)
+    img = np.repeat(top * (1 - yy) + bot * yy, w, axis=1).astype(np.float32)
+    for _ in range(9):
+        x0, y0 = rng.randint(0, w), rng.randint(0, h)
+        ww, hh = rng.randint(w // 8, w // 2), rng.randint(h // 10, h // 3)
+        c = np.array([rng.randint(30, 225) for _ in range(3)], dtype=np.float32)
+        patch = img[y0:y0 + hh, x0:x0 + ww]
+        img[y0:y0 + hh, x0:x0 + ww] = patch * 0.35 + c * 0.65
+    im = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8)).filter(
+        ImageFilter.GaussianBlur(6))
+    arr = np.array(im, dtype=np.float32) + rng.normal(0, 10, (h, w, 3))
+    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB")
+
+
+def _chrome_ink(cfg: Dict) -> Tuple[int, int, int]:
+    if cfg.get("style") in ("telegram", "whatsapp", "dingtalk"):
+        return (255, 255, 255)
+    return (232, 232, 232) if cfg.get("dark") else (20, 20, 20)
+
+
+def build_flat_chrome(cfg: Dict, width: int, top_h: int,
+                      height: int, bottom_y: int):
+    """自绘状态栏/标题栏/输入栏: 供没有真实裁图素材的第三方主题使用。"""
+    style = cfg.get("style", "wechat")
+    dark = bool(cfg.get("dark"))
+    ink = _chrome_ink(cfg)
+    sub = (200, 200, 200) if ink[0] > 150 else (120, 120, 120)
+    accent = tuple(cfg.get("accent", (120, 170, 255)))
+    if style in ("telegram", "whatsapp", "dingtalk"):
+        head = accent
+    elif style == "imessage":
+        head = (246, 246, 246)
+    elif style == "sms":
+        head = (247, 247, 247)
+    elif style == "tablet":
+        head = (250, 250, 251)
+    else:
+        head = (28, 28, 28) if dark else (237, 237, 237)
+
+    top = Image.new("RGB", (width, top_h), head)
+    d = ImageDraw.Draw(top)
+    small = top_h < 70
+    sb = 18 if small else 24
+    d.text((14, sb / 2.0), "9:41", font=load_font(9 if small else 11, 600),
+           fill=ink, anchor="lm")
+    bx, by = width - 34, (5 if small else 8)
+    d.rectangle([bx, by, bx + 17, by + 8], outline=ink, width=1)
+    d.rectangle([bx + 2, by + 2, bx + 13, by + 7], fill=ink)
+    d.rectangle([bx + 17, by + 2, bx + 19, by + 6], fill=ink)
+    for k in range(4):
+        d.rectangle([width - 76 + k * 5, by + 8 - k * 2,
+                     width - 73 + k * 5, by + 8], fill=ink)
+    ty = (sb + top_h) / 2.0
+    tf = load_font(15 if small else 17, 600)
+    left_title = style in ("sms", "tablet")
+    if style != "sms":
+        d.line([(16, ty - 7), (9, ty), (16, ty + 7)], fill=ink, width=2)
+    tx = 56 if left_title else width / 2.0
+    d.text((tx, ty), cfg.get("title", ""), font=tf, fill=ink,
+           anchor="lm" if left_title else "mm")
+    if cfg.get("subtitle") and not small:
+        d.text((tx, ty + 18), cfg["subtitle"], font=load_font(10, 400),
+               fill=sub, anchor="lm" if left_title else "mm")
+    for k in range(3):
+        d.ellipse([width - 30 + k * 6, ty - 2, width - 26 + k * 6, ty + 2], fill=ink)
+
+    bh = height - bottom_y
+    if dark:
+        bbot, pill, hint = (28, 28, 28), (48, 48, 48), (150, 150, 150)
+    elif style == "imessage":
+        bbot, pill, hint = (248, 248, 248), (255, 255, 255), (150, 150, 150)
+    elif style == "xhs":
+        bbot, pill, hint = (255, 255, 255), (244, 244, 244), (160, 160, 160)
+    else:
+        bbot, pill, hint = (247, 247, 247), (255, 255, 255), (160, 160, 160)
+    bot = Image.new("RGB", (width, bh), bbot)
+    d2 = ImageDraw.Draw(bot)
+    d2.line([(0, 0), (width, 0)], fill=(55, 55, 55) if dark else (210, 210, 210))
+    y0 = max(4, (bh - 34) // 2)
+    y1 = min(bh - 4, y0 + 34)
+    cx = 18 if small else 22
+    d2.ellipse([cx - 9, (y0 + y1) / 2 - 9, cx + 9, (y0 + y1) / 2 + 9],
+               outline=(150, 150, 150), width=2)
+    x0, x1 = cx + 18, width - 56
+    d2.rounded_rectangle([x0, y0, x1, y1], radius=8, fill=pill)
+    if cfg.get("placeholder"):
+        d2.text((x0 + 12, (y0 + y1) / 2.0), cfg["placeholder"],
+                font=load_font(12, 400), fill=hint, anchor="lm")
+    cy = (y0 + y1) / 2.0
+    d2.ellipse([width - 46, cy - 15, width - 16, cy + 15],
+               fill=accent if style in ("telegram", "whatsapp", "dingtalk")
+               else (120, 170, 255))
+    d2.line([(width - 31, cy - 6), (width - 31, cy + 6)], fill=(255, 255, 255), width=2)
+    return top, bot
+
+
+
 # ---------------------------------------------------------------------------
 # 文档(整条聊天长图)预渲染
 # ---------------------------------------------------------------------------
@@ -212,6 +340,7 @@ class Doc:
         self.blocks: List[Block] = []
         self.height = 0
         self.image: Optional[Image.Image] = None
+        self._avatar_cache: Dict[Tuple, Image.Image] = {}
         self._assets = self._load_assets(theme)
         self._wave = THEME.get("voice_style") == "wave"
         self._bubble_ts = bool(G.get("bubble_ts"))
@@ -230,15 +359,35 @@ class Doc:
             out["vicon_recv"] = None
         if "vicon_sent" not in out:
             out["vicon_sent"] = None
+        # 没有真实裁图的主题 → 自绘状态栏/标题栏/输入栏
+        if "chrome_top" not in out and THEME.get("chrome"):
+            out["chrome_top"], out["chrome_bottom"] = build_flat_chrome(
+                THEME["chrome"], W, TOP_CHROME_H, H, BOTTOM_CHROME_Y)
         wp = THEME.get("wallpaper")
-        out["wallpaper"] = (Image.open(ASSETS / wp).convert("RGB")
-                            if wp and (ASSETS / wp).exists() else None)
+        if wp and (ASSETS / wp).exists():
+            out["wallpaper"] = Image.open(ASSETS / wp).convert("RGB")
+        elif THEME.get("wallpaper_gen") == "photo":
+            out["wallpaper"] = make_wallpaper(W, VIEW_H)
+        else:
+            out["wallpaper"] = None
         out["chip_play"] = Image.open(ASSETS / "chip_play_a.png").convert("RGB")
         out["chip_speed"] = Image.open(ASSETS / "chip_speed_a.png").convert("RGB")
         return out
 
     # -- 排版 ---------------------------------------------------------------
     def _text_lines(self, text: str, font, max_w: int) -> List[str]:
+        # 英文按词折行(逐字符折行会把单词切断); 中英混排仍按字符
+        ascii_alpha = sum(1 for ch in text if ch.isascii() and ch.isalpha())
+        if ascii_alpha > len(text) * 0.5:
+            lines, cur = [], ""
+            for word in text.split(" "):
+                cand = (cur + " " + word).strip()
+                if font.getlength(cand) > max_w and cur:
+                    lines.append(cur)
+                    cur = word
+                else:
+                    cur = cand
+            return lines + ([cur] if cur else [])
         lines, cur = [], ""
         for ch in text:
             if font.getlength(cur + ch) > max_w and cur:
@@ -268,6 +417,16 @@ class Doc:
         return int(G.get("min_block_h", G["avatar"]))
 
     def _measure(self, m: Dict) -> Tuple[int, dict]:
+        """返回 (块高, 布局信息); 群聊昵称行额外占高。"""
+        h, info = self._measure_body(m)
+        return h + self._nick_h(m), info
+
+    def _nick_h(self, m: Dict) -> int:
+        if not (THEME.get("nickname") and self._side(m) == "收" and m.get("name")):
+            return 0
+        return int(G.get("nick_h", 0))
+
+    def _measure_body(self, m: Dict) -> Tuple[int, dict]:
         """返回 (块高, 布局信息)。"""
         kind = m["kind"]
         side = self._side(m)
@@ -278,6 +437,12 @@ class Doc:
         if kind in ("text", "quote"):
             font = load_font(G["font_size"])
             lines = self._text_lines(m["text"], font, G["bubble_max_w"] - 2 * G["pad_x"])
+            if G.get("bubble_style") == "none":
+                # 短信风: 无气泡, 文本块直接按行高排版
+                th = len(lines) * G["line_h"]
+                return (max(th, block_min),
+                        {"kind": kind, "lines": lines, "bw": G["bubble_max_w"],
+                         "bh": th, "th": th})
             bw = int(max(font.getlength(l) for l in lines) + 2 * G["pad_x"])
             bw = min(bw, G["bubble_max_w"])
             th = 2 * G["pad_v"] + len(lines) * G["line_h"]
@@ -344,7 +509,11 @@ class Doc:
 
     # -- 绘制 ---------------------------------------------------------------
     def _side(self, m: Dict) -> str:
-        return {"A": "发", "B": "收"}.get(m.get("sender", ""), "")
+        """A(录屏者)=发; 其余非空发送者(含群聊 C/D)=收。"""
+        s = m.get("sender", "")
+        if s == "A":
+            return "发"
+        return "收" if s and s != "-" else ""
 
     def _add_row(self, text: str, kind: str, xy, font, anchor="lm") -> None:
         x0, y0, x1, y1 = font.getbbox(text, anchor=anchor)
@@ -394,11 +563,25 @@ class Doc:
         out.paste(Image.fromarray(arr, "RGB"), (0, 0), mask)
         return out
 
-    def _avatar(self, img, side, y0) -> None:
+    def _avatar(self, img, side, y0, m: Optional[Dict] = None) -> None:
+        mode = THEME.get("show_avatar", "both")
+        if not side or mode == "none" or (mode == "recv" and side == "发"):
+            return
         key = "avatar_recv" if side == "收" else "avatar_sent"
         av = self._assets.get(key)
         if av is None:
-            return
+            # 新主题没有真实裁图 → 用彩色底 + 姓名首字生成
+            sender = (m or {}).get("sender", "")
+            item = (THEME.get("avatar_palette") or {}).get(sender)
+            if not item:
+                return
+            ck = (sender, G["avatar"])
+            if ck not in self._avatar_cache:
+                self._avatar_cache[ck] = gen_avatar(
+                    item[1], item[0], int(G["avatar"]),
+                    THEME.get("avatar_shape", "square"),
+                    int(G.get("avatar_radius", 8)))
+            av = self._avatar_cache[ck]
         x = G["avatar_x_recv"] if side == "收" else G["avatar_x_sent"]
         y = y0 + int(G.get("avatar_y_off", 0))
         r = int(G.get("avatar_radius", 0))
@@ -468,13 +651,32 @@ class Doc:
             self.blocks.append(blk)
             return
 
-        self._avatar(img, side, y0)
+        self._avatar(img, side, y0, m)
         recv_x0 = G["recv_body_x0"]
         sent_x1 = G["sent_body_x1"]
+        # 群聊: 收侧气泡上方先画昵称(昵称是 UI 元素, 不是消息, 不进 rows)
+        nick = self._nick_h(m)
+        if nick:
+            nf = load_font(int(G.get("nick_font", 13)), 400)
+            ncol = (THEME.get("nick_colors") or {}).get(
+                m.get("sender", ""), [110, 110, 110])
+            d.text((recv_x0, y0 + nick / 2.0), m.get("name", ""), font=nf,
+                   fill=tuple(ncol), anchor="lm")
+            y0 += nick
         fill = tuple(COL["recv"] if side == "收" else COL["sent"])
         ink = tuple(COL.get("sent_text", COL["text"]) if side == "发" else COL["text"])
 
         if kind in ("text", "quote"):
+            if G.get("bubble_style") == "none":
+                # 短信风: 无气泡, 收侧左对齐 / 发侧右对齐
+                font = load_font(G["font_size"])
+                for k, line in enumerate(info["lines"]):
+                    cy = y0 + G["pad_v"] + k * G["line_h"] + G["line_h"] / 2.0
+                    lx = (recv_x0 if side == "收"
+                          else sent_x1 - font.getlength(line))
+                    self._draw_text(d, img, line, (lx, cy), font, ink, "message")
+                self.blocks.append(blk)
+                return
             bw, bh = info["bw"], info["bh"]
             x0 = recv_x0 if side == "收" else sent_x1 - bw
             x1 = x0 + bw
@@ -801,6 +1003,24 @@ class Composer:
             d.rectangle([x, int(round(cy - hh / 2.0)),
                          x + bw - 1, int(round(cy + hh / 2.0))], fill=col)
 
+    def _draw_sidebar(self, d, sw: int) -> None:
+        """平板横屏左栏: 只有头像/文字占位块, 不放可读文字(避免污染 OCR 评测)。"""
+        d.rectangle([0, VIEW_TOP, sw, VIEW_BOTTOM], fill=(247, 248, 250))
+        d.line([(sw, VIEW_TOP), (sw, VIEW_BOTTOM)], fill=(220, 222, 226))
+        row_h = 58
+        k = 0
+        while VIEW_TOP + 10 + k * row_h + 44 <= VIEW_BOTTOM:
+            y = VIEW_TOP + 10 + k * row_h
+            if k == 1:
+                d.rectangle([6, y - 6, sw - 6, y + 46], fill=(232, 238, 250))
+            d.ellipse([16, y + 4, 52, y + 40],
+                      fill=(170 + (k * 37) % 60, 188, 210))
+            d.rounded_rectangle([62, y + 9, sw - 26, y + 19], radius=4,
+                                fill=(214, 217, 223))
+            d.rounded_rectangle([62, y + 26, sw - 70, y + 34], radius=4,
+                                fill=(228, 230, 235))
+            k += 1
+
     def frame(self, off: float, t: float, scrolling: bool) -> np.ndarray:
         doc = self.doc
         o = int(round(off))
@@ -813,6 +1033,9 @@ class Composer:
         else:
             canvas.paste(crop, (0, VIEW_TOP))
         d = ImageDraw.Draw(canvas)
+        sw = int(G.get("sidebar_w", 0) or 0)
+        if sw:
+            self._draw_sidebar(d, sw)
 
         for b in doc.blocks:
             m = doc.msgs[b.idx]
@@ -1031,7 +1254,9 @@ def prepare_tts(msgs: List[Dict], tts_dir: Path) -> Dict[int, Path]:
     for i, m in enumerate(msgs):
         if m["kind"] != "voice" or not m.get("play", True) or not m.get("captured", True):
             continue
-        voice = VOICE_A if m.get("sender") == "A" else VOICE_B
+        voice = (THEME.get("voices") or {}).get(
+            "A" if m.get("sender") == "A" else "B",
+            VOICE_A if m.get("sender") == "A" else VOICE_B)
         path = tts_clip(m["spoken"], voice, tts_dir)
         clips[i] = path
         real = len(decode_mono(path)) / float(SR)
@@ -1162,7 +1387,8 @@ def main() -> None:
         vid = meta["id"]
         theme = meta["theme"]
         apply_theme(theme)
-        clips = prepare_tts(msgs, out / "tts_cache")
+        # 预览只要版式, 跳过 TTS(避免网络等待); 正片才回填真实时长
+        clips = {} if args.preview else prepare_tts(msgs, out / "tts_cache")
         doc = Doc(msgs, theme)
         max_off = max(0, doc.height - VIEW_H)
         start_off = 0 if meta["start"] == "top" else max_off
@@ -1229,7 +1455,8 @@ def main() -> None:
             p = play_map.get(i)
             gt_msgs.append({
                 "idx": i + 1, "sender": m.get("sender", "-"),
-                "side": {"A": "发", "B": "收"}.get(m.get("sender", ""), ""),
+                "side": doc._side(m),
+                "sender_name": m.get("name", ""),
                 "kind": m["kind"],
                 "screen_text": (m.get("text") or m.get("transcript")
                                 or (f'¥{m["amount"]} {m.get("status", "")}'
