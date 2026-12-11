@@ -310,11 +310,15 @@ def main():
              tracked("收到", 10, PLAIN_BOX),
              tracked("收到，你说", 3, BUBBLE_BOX)]
     kept, dropped = drop_ui_chrome(lines, provider)
-    check(f"剔除 3 条装饰行, got={dropped}", len(dropped) == 3, str(dropped))
-    check("保留集顺序 = 真消息(含两类假阳性场景) + 时间条",
-          [l.text for l in kept] == ["在吗", "17:59", "上次那份接口文档里，字段说",
+    check(f"剔除 2 条有明确角色的装饰行, got={dropped}", len(dropped) == 2, str(dropped))
+    check("卡片状区域中的普通文本保留，原顺序不变",
+          [l.text for l in kept] == ["年龄：26岁", "在吗", "17:59", "上次那份接口文档里，字段说",
                                      "收到", "收到，你说"],
           str([l.text for l in kept]))
+    panel_line = tracked("真诚的回复，更能感受到你的真心~", 6, INPUT_BOX, 7, INPUT_BOX)
+    check("气泡证据覆盖界面文案与面板证据",
+          drop_ui_chrome([panel_line], provider,
+                         bubble_frame_provider=lambda fid: [(INPUT_BOX, "收")])[0] == [panel_line])
     check("frame_provider=None 时原样返回",
           drop_ui_chrome(lines, None)[1] == [])
     check("chat_enabled=False 时原样返回",

@@ -273,6 +273,17 @@ class RoiManager:
                 f"内容带过小, 改用结构法 / Band too small, try structural",
                 extra={"frame_h": int(h), "pairs": self._pairs})
             return self._fallback_box(margin_box, "时序活动带过小")
+        # Motion proves that pixels belong in the viewport. Stationary pixels
+        # need independent boundary evidence before they can be excluded.
+        structural_box = self._structural_box() or margin_box
+        motion_box = box
+        _, motion_top, _, motion_height = box
+        _, structural_top, _, structural_height = structural_box
+        structural_mid = structural_top + structural_height / 2
+        if not motion_top <= structural_mid < motion_top + motion_height:
+            top = min(motion_top, structural_top, margin_box[1])
+            bottom = max(motion_top + motion_height, structural_top + structural_height)
+            box = (box[0], top, box[2], bottom - top)
         self._roi_box = box
         ratio = self._activity.astype(np.float32) / self._pairs
         self._logger.log(
@@ -281,6 +292,8 @@ class RoiManager:
             f"ratio_p50={float(np.median(ratio)):.3f}, "
             f"ratio_max={float(ratio.max()):.3f})",
             extra={"roi": list(box),
+                   "motion_roi": list(motion_box),
+                   "structural_roi": list(structural_box),
                    "band_top": int(box[1]),
                    "band_bottom": int(box[1] + box[3]),
                    "pairs": self._pairs,

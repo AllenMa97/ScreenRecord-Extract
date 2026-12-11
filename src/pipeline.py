@@ -48,7 +48,9 @@ from src.content_assembler import ContentAssembler
 from src.data_types import TextLine
 from src.utils.behavior_logger import BehaviorLogger
 from src.utils.image_utils import compute_mae, compute_dhash, hamming_distance
-from src.visual.chat_scene import chat_scene_reason
+from src.visual.chat_scene import GALLERY_VIEWER, chat_scene_reason, viewer_page_title
+from src.visual.chat_layout import frame_text_roles, inline_clock_heights
+from src.audio.playback_evidence import match_playback
 from src.visual.scene_timeline import build_timeline
 from src.visual.bubble_detector import (
     create_bubble_detector, filter_system_lines)
@@ -91,7 +93,7 @@ from src.audio.voice_bubble_scanner import (VoiceBubbleScanner,
                                             merge_ocr_and_vision,
                                             probe_media_duration)
 from src.audio.audio_loader import has_audio_track
-from src.audio.report_merge import (build_scroll_curve, merge_into_result,
+from src.audio.report_merge import (_text_segments, build_scroll_curve, merge_into_result,
                                     scroll_offset_at)
 from src.audio.data_types import VoiceEvent
 from src.audio.ocr_voice_scanner import OcrVoiceScanner, parse_duration_seconds
@@ -124,7 +126,7 @@ _UI_DIVIDER_BAND_LO = 15     # 带下界: strip_h 之下偏移
 _UI_DIVIDER_BAND_HI = 115    # 带上界: strip_h 之下偏移
 # 尾随聊天时间戳: OCR 常把消息与相邻时间戳粘成一行("对啊23:47"/"我没有切换23:40.11"),
 # 时间戳是界面标记, 剥离后才是消息正文。
-_TRAILING_STAMP_RE = re.compile(r"\d{1,2}:\d{2}(?:\.\d+)?\s*[√✓Vv]?\s*$")
+_TRAILING_STAMP_RE = re.compile(r"(?<!\d)(?P<time>\d{1,2}:\d{2})(?:\.\d+)?\s*(?P<receipt>[√✓✔]+)?\s*$")
 # 语音气泡时长标签(如 "5\" ((" / ") 4\"" / "18\" (" / "4° ("):
 # 语音消息气泡渲染"时长 + 播放图标", OCR 常把图标读成引号/括号/度号, 得到
 # 一串"数字 + 引号/括号"的伪文本。它是界面标记(气泡元信息)而非消息正文。
@@ -317,13 +319,13 @@ class ExtractionPipeline:
         self._start_time: float = 0.0
         self._last_progress_ts: float = 0.0
         self._progress_interval: float = 2.0  # 控制台进度打印间隔(秒)
-        # 聊天/非聊天界面分离: 非聊天帧(转账回单/银行页/设置页/长按菜单等)的
-        # OCR行整帧丢弃, 从入口挡住非聊天内容污染正文。逐帧判定结果按fid暂存,
-        # 供消费线程(_consume_ocr_frame)查用; 采用有界字典防止长视频下无限增长。
+        # 背景候选和缓存的页面判定按帧号在消费 OCR 时取出。
         self._chat_scene_filter: bool = bool(config.roi.get("chat_scene_filter", True))
         self._chat_wall_ratio: float = float(config.roi.get("chat_wall_ratio", 0.35))
         self._frame_chat: dict = {}
-        self._frame_chat_max: int = 64
+        self._plain_page_candidates: set[int] = set()
+        self._cached_gallery_frames: set[int] = set()
+        self._gallery_texts: List[str] = []
         # 场景时间线: 每张已OCR帧的 (时间, 是否聊天, 原始OCR文本) 观测, 供
         # 后处理做"页面切分+事件标注"(纯规则, 不依赖LLM)。
         self._timeline_enabled: bool = bool(config.roi.get("timeline_enabled", True))
@@ -396,6 +398,8 @@ class ExtractionPipeline:
         # 第二遍视觉扫描(语音气泡): 与主循环共用解码帧; 预热ROI定稿前用终版
         # ROI补扫前缀, 之后由采样器按抽样节奏喂帧(不再重复解码整片视频)。
         self._video_path: str = ""
+        self._landscape = False
+        self._sidebar_lines: List[TextLine] = []
         self._voice_scanner = None
         self._scan_hook_attached: bool = False
         self._vision_events: List[object] = []
@@ -458,6 +462,7 @@ class ExtractionPipeline:
         self._scroll_min_interval: float = float(
             config.sampling.get("scroll_min_interval_seconds", 0.12))
         self._last_ocr_ts: Optional[float] = None
+        self._last_ocr_was_scroll = False
         # settle式快照(见producer_loop): 运动段抑制OCR, 运动结束送静止帧;
         # 长滚动(超过抑制时长)按滚动抽稀粒度抽稀送检——只放行携带滚动中露出
         # 新内容的帧(快速跳变content_change与降速静止帧), 真实滚动位移
@@ -556,6 +561,7 @@ class ExtractionPipeline:
         # 检测ROI(使用第一帧)
         first_frame = self._sampler.peek_first_frame()
         if first_frame is not None:
+            self._landscape = first_frame.shape[1] > first_frame.shape[0]
             roi_box = self._roi_manager.detect_roi(first_frame)
             # ROI 预扫描: 预热期(开头几十帧)常常整屏静止, 行活动率全 0 → 自适应
             # 必然失败并退回固定 margin(实测 432x960 微信真实视口 99~879, margin
@@ -1107,14 +1113,29 @@ class ExtractionPipeline:
                            "visual": visual_lines},
                           f, ensure_ascii=False, indent=1)
         _filter_chrome_lines(result.get("sections") or [])
+        order_align = str(self._audio_cfg.get("order_align", "auto"))
+        evidence = None
+        if order_align == "auto":
+            try:
+                evidence = match_playback(
+                    self._video_path, _text_segments(transcript.segments),
+                    order_bubbles or self._audio_events, scroll_curve,
+                    self._safe_float(self._audio_cfg, "bubble_sample_interval_s", 0.2),
+                )
+            except (OSError, ValueError, cv2.error) as error:
+                evidence = {}
+                self._logger.log("pipeline", "playback_probe_error", str(error))
+            self._logger.log("pipeline", "playback_evidence",
+                             f"播放状态确认 {len(evidence)} 段转写")
         merge_into_result(
             result, transcript, self._audio_events,
             max_match_gap_s=self._safe_float(self._audio_cfg, "match_gap_s", 1.5),
             inject_chat=bool(self._audio_cfg.get("inject_chat", True)),
-            order_align=str(self._audio_cfg.get("order_align", "auto")),
+            order_align=order_align,
             visual_lines=visual_lines,
             scroll_curve=scroll_curve,
             order_bubbles=order_bubbles,
+            playback_evidence=evidence,
         )
 
     def _prescan_roi(self, video_path: str,
@@ -1316,7 +1337,7 @@ class ExtractionPipeline:
             # 或清洗逻辑变化时递增, 使旧缓存失效, 强制重新OCR。
             fingerprint = hashlib.sha1(
                 f"{os.path.basename(video_path)}|{st.st_size}|{int(st.st_mtime)}"
-                f"|bbox_xyxy_v4_scene_events"
+                f"|bbox_xyxy_v14_scroll_clock_roles|chat_filter={self._chat_scene_filter}|roi={self._roi_manager.roi_box}"
                 .encode()
             ).hexdigest()[:16]
             stem = os.path.splitext(os.path.basename(video_path))[0]
@@ -1425,6 +1446,8 @@ class ExtractionPipeline:
                         self._frame_events[fid] = [str(e) for e in events if e]
                     if "chat" in item:
                         self._frame_chat[fid] = bool(item["chat"])
+                    if item.get("gallery"):
+                        self._cached_gallery_frames.add(fid)
                     count += 1
             if count > 0 or content_count > 0:
                 self._logger.log("pipeline", "cache_load",
@@ -1625,7 +1648,8 @@ class ExtractionPipeline:
                          bubbles: Optional[List] = None,
                          events: Optional[List[str]] = None,
                          chat: Optional[bool] = None,
-                         raw_lines: Optional[List[TextLine]] = None) -> None:
+                         raw_lines: Optional[List[TextLine]] = None,
+                         gallery: bool = False) -> None:
         """增量写OCR结果到缓存
 
         mock模式为测试模式, 合成行(mock_line_xxx)绝不写入缓存, 否则会污染
@@ -1675,6 +1699,8 @@ class ExtractionPipeline:
                 } for t in raw_lines]
             if scene_texts:
                 item["scene"] = scene_texts
+            if gallery:
+                item["gallery"] = True
             if bubbles:
                 item["bubbles"] = [[list(bb), side] for bb, side in bubbles]
             if events:
@@ -1891,6 +1917,9 @@ class ExtractionPipeline:
             # 静止帧(内容完整清晰); 超过最长抑制时长(长滚动段)恢复送检保召回。
             # 运动段抑制期间跳过其余质量闸门, 避免滚动垃圾帧污染去重基线。
             is_motion = self._is_motion_fd(fd)
+            # The tracker may only vote on a scrolling read. Give the first
+            # settled observation its own OCR even when the pixels look alike.
+            confirm_scroll = self._last_ocr_was_scroll and not is_motion
             if self._settle_suppress_seconds > 0 and self._warmup_done:
                 if self._settle_motion:
                     self._settle_last_fd = fd
@@ -2098,7 +2127,7 @@ class ExtractionPipeline:
                         # 约0.2屏文本重叠>0.9) → 跳过OCR, 冗余交给消费端已有
                         # 语义去重; 距上次送检远(长滚动整段被抑制)仍送settle
                         # 兜底召回。0=禁用。
-                        if (self._settle_skip_interval > 0
+                        if (not confirm_scroll and self._settle_skip_interval > 0
                                 and self._last_ocr_ts is not None
                                 and ts - self._last_ocr_ts
                                 < self._settle_skip_interval):
@@ -2161,7 +2190,7 @@ class ExtractionPipeline:
             # settle_skip相同的"距上次送检时长"门控一并跳过。新内容(弹窗/
             # toast/切换)在首次出现的帧即为content_change/高新颖度, 已走
             # value_break送检, 不受此门控影响(故需not is_motion排除break帧)。
-            if (self._settle_skip_interval > 0
+            if (not confirm_scroll and self._settle_skip_interval > 0
                     and self._warmup_done
                     and not is_motion
                     and self._last_ocr_ts is not None
@@ -2214,7 +2243,7 @@ class ExtractionPipeline:
                     continue
 
             # 像素级强去重: 与上一张送OCR的图基本重复则跳过(保底, 不送OCR)
-            if self._last_ocr_gray is not None:
+            if self._last_ocr_gray is not None and not confirm_scroll:
                 dup_mae = compute_mae(self._last_ocr_gray, fd.gray_small)
                 if dup_mae < self._dedup_send_min_mae:
                     self._inc_stats("frames_cv_dup_skipped", 1)
@@ -2240,7 +2269,8 @@ class ExtractionPipeline:
                 )
 
             # 高置信度重复: 跳过OCR
-            if dedup_result.confidence_tier == ConfidenceTier.HIGH_CONF_DUP:
+            if (dedup_result.confidence_tier == ConfidenceTier.HIGH_CONF_DUP
+                    and not confirm_scroll):
                 self._inc_stats("frames_dedup_skipped", 1)
                 self._save_sampled_frame(fd, "dup")
                 self._logger.log("pipeline", "skip_duplicate",
@@ -2255,7 +2285,7 @@ class ExtractionPipeline:
             content_h16 = None
             if self._content_reuse_max_hd > 0:
                 content_h16 = compute_dhash(gray, 16)
-                reused = self._find_content_reuse(content_h16)
+                reused = None if confirm_scroll else self._find_content_reuse(content_h16)
                 if reused is not None:
                     src_fid, src_ts, hd, src_lines = reused
                     # 用当前帧的fid/ts重新盖章
@@ -2284,6 +2314,7 @@ class ExtractionPipeline:
                                              jpeg_bytes=_jpeg)
                     self._last_ocr_gray = fd.gray_small.copy()
                     self._last_ocr_ts = ts
+                    self._last_ocr_was_scroll = self._is_scroll_fd(fd)
                     self._frame_value.update_reference(fd.gray_small)
                     self._logger.log(
                         "pipeline", "content_reuse",
@@ -2299,6 +2330,11 @@ class ExtractionPipeline:
             print(f"[OCR] 帧{fid} ({ts:.1f}s): 正在识别...", flush=True)
             self._last_ocr_gray = fd.gray_small.copy()
             self._last_ocr_ts = ts
+            self._last_ocr_was_scroll = self._is_scroll_fd(fd)
+            if confirm_scroll:
+                self._logger.log("pipeline", "scroll_confirmation",
+                                 f"帧{fid}: 滚动送检后的静止帧重新识别",
+                                 frame_id=fid)
             self._frame_value.update_reference(fd.gray_small)
             self._mark_chat_scene(fid, ts, fd.roi_frame)
             # 记录裁图用的 ROI 原点: 该帧 OCR 行的 bbox 是这一版 ROI 的局部坐标
@@ -2605,27 +2641,18 @@ class ExtractionPipeline:
                 del self._pending_rois[k]
 
     def _mark_chat_scene(self, fid: int, ts: float, roi_frame) -> None:
-        """判定该帧是否为聊天界面并暂存结果(供消费线程查用)。
-
-        非聊天帧(转账回单/银行页/设置页/长按菜单等)整帧丢弃其OCR行, 从入口
-        挡住非聊天内容污染正文; 非聊天判定会写行为日志(便于回溯)。
-        """
+        """记录背景候选证据。整帧丢弃由消费端根据可识别页面证据决定。"""
         if not self._chat_scene_filter:
             return
         if fid in self._frame_chat:
-            # 缓存重放: 该帧的聊天/非聊天判定已随缓存还原(非聊天页在实时
-            # 判定里可能因页面卡片被判成聊天), 不再用现场判定覆盖。
+            # 重放时沿用缓存中的页面判定。
             return
         is_chat, reason = chat_scene_reason(roi_frame, self._chat_wall_ratio)
-        self._frame_chat[fid] = is_chat
-        if len(self._frame_chat) > self._frame_chat_max:
-            for k in sorted(self._frame_chat)[
-                    :len(self._frame_chat) - self._frame_chat_max]:
-                del self._frame_chat[k]
         if not is_chat:
+            self._plain_page_candidates.add(fid)
             self._logger.log(
-                "pipeline", "non_chat_frame",
-                f"帧{fid}({ts:.1f}s): 非聊天界面({reason}), 丢弃该帧OCR行",
+                "pipeline", "scene_candidate",
+                f"帧{fid}({ts:.1f}s): 背景候选({reason}), 保留OCR行待判定",
                 frame_id=fid, extra={"reason": reason})
 
     def _apply_pending_keyframe_resets(self) -> None:
@@ -2649,7 +2676,8 @@ class ExtractionPipeline:
 
     def _clean_ocr_lines(self, lines: List[TextLine],
                          scroll_frame: bool = False,
-                         roi_w: int = 0, roi_h: int = 0) -> List[TextLine]:
+                         roi_w: int = 0, roi_h: int = 0,
+                         clock_heights: Optional[dict[str, int]] = None) -> List[TextLine]:
         """
         OCR行级清洗(乱码/半截/界面元素过滤)
         保守规则, 宁少删: 只删明显垃圾行与确定的界面元素。
@@ -2742,15 +2770,16 @@ class ExtractionPipeline:
                             and (len(t) <= _UI_SHORT_LEN
                                  or has_marker or is_centered)):
                         continue
-            # 尾随聊天时间戳剥离: OCR 常把消息与相邻时间戳粘成一行
-            # ("对啊23:47"/"我没有切换23:40.11"), 时间戳是界面标记, 剥离后
-            # 才是消息正文(完整时间戳行在上面已保留, 不受影响)。
-            t2 = _TRAILING_STAMP_RE.sub("", t).strip()
-            if t2 != t:
-                t = t2
+            # 裸时间可以是正文。仅在同帧独立读到同值的小号脚注时剥离。
+            stamp = _TRAILING_STAMP_RE.search(t)
+            clock_height = (clock_heights or {}).get(stamp["time"]) if stamp else None
+            if stamp and (stamp["receipt"] or
+                          (clock_height is not None and clock_height < ln.bbox[3] - ln.bbox[1])):
+                t = t[:stamp.start()].strip()
                 if not t:
                     continue
-                ln = TextLine(text=t, bbox=ln.bbox, confidence=ln.confidence)
+                ln = TextLine(text=t, bbox=ln.bbox, confidence=ln.confidence,
+                              frame_id=ln.frame_id, timestamp=ln.timestamp)
             # 纯符号/标点
             if re.fullmatch(r"[\W_]+", t):
                 continue
@@ -2781,9 +2810,6 @@ class ExtractionPipeline:
                 # 滚动帧: 日文假名(残影错字常见, 如"芯ラ人联尔芯")
                 if re.search(r"[\u3040-\u30ff]", t):
                     continue
-                # 滚动帧: 短中文碎片(残影半截行)
-                if len(t) <= 2 and re.search(r"[\u4e00-\u9fff]", t):
-                    continue
             cleaned.append(ln)
         return cleaned
 
@@ -2791,15 +2817,19 @@ class ExtractionPipeline:
                                 ocr_lines: List[TextLine],
                                 scroll_frame: bool, ocr_failed: bool,
                                 reason: str,
-                                events: Optional[List[str]] = None) -> None:
+                                events: Optional[List[str]] = None,
+                                gallery: bool = False) -> None:
         """非聊天帧: 丢弃整帧OCR行, 仅落空缓存保证断点重放结果一致。"""
         self._inc_stats("frames_non_chat_skipped", 1)
+        self._logger.log(
+            "pipeline", "non_chat_frame", f"帧{fid}: {reason}, 丢弃{len(ocr_lines)}行",
+            frame_id=fid, extra={"reason": reason, "line_count": len(ocr_lines)})
         if events:
             self._frame_events[fid] = list(events)
         if fid not in self._ocr_cache and not ocr_failed:
             self._write_ocr_cache(
                 fid, ts, [], scene_texts=[t.text for t in ocr_lines],
-                events=events, chat=False)
+                events=events, chat=False, gallery=gallery)
             self._ocr_cache[fid] = []
         print(f"[OCR] 帧{fid}: {reason}, 丢弃{len(ocr_lines)}行", flush=True)
         self._emit("ocr_frame", frame_id=fid, timestamp=round(ts, 2),
@@ -2838,14 +2868,27 @@ class ExtractionPipeline:
         # 场景观测(原始OCR文本, 先于聊天过滤记录): 非聊天页的文字用于后续
         # 页面分类(如"个人信息/账单"), 不能因为丢弃正文而丢失。
         chat_flag = self._frame_chat.pop(fid, True)
+        plain_candidate = fid in self._plain_page_candidates
+        self._plain_page_candidates.discard(fid)
         scene_texts = ([t.text for t in ocr_lines]
                        or self._scene_cache.pop(fid, []))
+        gallery = fid in self._cached_gallery_frames
+        self._cached_gallery_frames.discard(fid)
+        viewer = (viewer_page_title(ocr_lines, roi_w, plain_candidate=plain_candidate,
+                                    preceding_gallery_texts=self._gallery_texts)
+                  if self._chat_scene_filter and chat_flag and not ocr_failed else "")
+        if viewer:
+            chat_flag = False
+            gallery = viewer == GALLERY_VIEWER
+        if not ocr_failed:
+            self._gallery_texts = scene_texts if gallery else []
         obs = None
         if self._timeline_enabled and scene_texts:
             obs = {"fid": fid, "ts": ts, "is_chat": chat_flag,
                    "texts": scene_texts}
             self._scene_obs.append(obs)
         if self._chat_scene_filter and not chat_flag:
+            self._sidebar_lines = []
             # 非聊天页的页面元素(银行卡/转账/APK...)是高光事件, 文字页背景
             # 判定为"非聊天"时元素模型可补充更具体的页面标签。
             # 先取回缓存中已持久化的事件: 重放时本帧不再跑 OCR/检测。
@@ -2858,12 +2901,28 @@ class ExtractionPipeline:
             if obs is not None and events:
                 obs["events"] = events
             self._discard_non_chat_frame(
-                fid, ts, ocr_lines, scroll_frame, ocr_failed, "非聊天界面",
-                events=events)
+                fid, ts, ocr_lines, scroll_frame, ocr_failed,
+                f"查看器证据：{viewer}" if viewer else "缓存中的非聊天界面",
+                events=events, gallery=gallery)
             return
         raw_ocr_lines = list(ocr_lines)
+        clock_heights = None
+        if self._chat_scene_filter and not ocr_failed and fid not in self._ocr_cache:
+            frame = self._sampler.read_roi_frame(fid) if self._landscape else None
+            roles = frame_text_roles(ocr_lines, frame, landscape=self._landscape,
+                                     previous_sidebar=self._sidebar_lines)
+            clock_heights = inline_clock_heights(ocr_lines, roles)
+            self._sidebar_lines = [line for line in ocr_lines if roles.get(id(line)) == "sidebar"]
+            if roles:
+                self._logger.log("pipeline", "ocr_layout_roles",
+                                 f"帧{fid}: 过滤{len(roles)}行已识别界面文字",
+                                 frame_id=fid,
+                                 extra={"roles": [{"text": line.text, "role": roles[id(line)]}
+                                                   for line in ocr_lines if id(line) in roles]})
+                ocr_lines = [line for line in ocr_lines if id(line) not in roles]
         ocr_lines = self._clean_ocr_lines(
-            ocr_lines, scroll_frame=scroll_frame, roi_w=roi_w, roi_h=roi_h)
+            ocr_lines, scroll_frame=scroll_frame, roi_w=roi_w, roi_h=roi_h,
+            clock_heights=clock_heights)
         if not ocr_failed:
             bubbles = self._detect_bubbles(fid) if ocr_lines else []
             text_events = self._text_element_events(ocr_lines)

@@ -700,11 +700,22 @@ def is_ui_chrome_line(line: TrackedLine, frame_provider,
     return evaluated > 0
 
 
+_COMPOSER_PROMPT_RE = re.compile(r"真诚的回复[，,、]?更能感受到你的真心[~～。！!]*")
+
+
+def _has_panel_role(text: str) -> bool:
+    """Known UI copy may corroborate a panel-shaped region."""
+    compact = re.sub(r"\s+", "", text)
+    return bool(_COMPOSER_PROMPT_RE.fullmatch(compact) or (
+        compact.startswith("一切以") and "均为诈骗" in compact and "举报" in compact
+    ))
+
+
 def drop_ui_chrome(lines: List[TrackedLine], frame_provider,
                    chat_enabled: bool = True,
                    bubble_frame_provider=None
                    ) -> Tuple[List[TrackedLine], List[str]]:
-    """剔除 App 界面装饰行 / drop fixed app-furniture lines.
+    """过滤有界面文案与面板形态双重证据的装饰行。
 
     返回: (保留的跟踪行, 被剔除行的文本列表)。无帧提供器/非聊天界面时原样返回。
 
@@ -718,6 +729,9 @@ def drop_ui_chrome(lines: List[TrackedLine], frame_provider,
     kept: List[TrackedLine] = []
     dropped: List[str] = []
     for line in lines:
+        if not _has_panel_role(line.text or ""):
+            kept.append(line)
+            continue
         if bubble_frame_provider is not None and _inside_yolo_bubble(
                 line, bubble_frame_provider):
             kept.append(line)

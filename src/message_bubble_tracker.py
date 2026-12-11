@@ -114,7 +114,7 @@ class MessageBubbleTracker:
         #    (非休眠)先认领, 休眠行无法顶替他人身份 —— 直接消除跨帧身份误并。
         candidates = []  # (pass, score, line_idx, tracked, in_grace)
         for i, line in enumerate(valid_lines):
-            found = self._find_match_scored(line, frame_id)
+            found = self._find_match_scored(line, frame_id, exact_text=not allow_new)
             if found is None:
                 continue
             tracked, score, in_grace = found
@@ -155,6 +155,8 @@ class MessageBubbleTracker:
                 alt = alt_grace = None
                 for tracked, in_grace in pool:
                     if tracked is cur or id(tracked) in claimed:
+                        continue
+                    if not allow_new and tracked.text != line.text:
                         continue
                     if not self._adjacent_rows(cur, tracked):
                         continue
@@ -258,7 +260,7 @@ class MessageBubbleTracker:
         """
         return self._max_appearance_sim(line.text, tracked, 1.01)
 
-    def _find_match_scored(self, line: TextLine, frame_id: int):
+    def _find_match_scored(self, line: TextLine, frame_id: int, *, exact_text: bool = False):
         """
         查找匹配, 返回 (最佳跟踪行, 综合评分, 是否为宽限行) 或 None。
 
@@ -295,6 +297,8 @@ class MessageBubbleTracker:
         best_grace: bool = False
 
         for tracked, in_grace in self._candidate_pool():
+            if exact_text and tracked.text != line.text:
+                continue
             score = self._match_strength(line, tracked, in_grace, frame_id)
             if score is None:
                 continue

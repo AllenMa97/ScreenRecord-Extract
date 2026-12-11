@@ -26,6 +26,7 @@ from src.llm_client import LlmClient
 from src.screenshot_filter import (collapse_screenshot_clusters,
                                    detect_screenshot_clusters)
 from src.utils.behavior_logger import BehaviorLogger
+from src.visual.chat_layout import layout_tracks
 
 
 class ContentAssembler:
@@ -81,6 +82,7 @@ class ContentAssembler:
         用于剔除"帧内有气泡布局、但自身不在任何气泡内"的居中系统提示。
         """
         self._bubble_frame_provider = provider
+        self._llm.set_bubble_frame_provider(provider)
 
     def set_content_band(self, roi_box) -> None:
         """设置终版内容带 ROI(x, y, w, h), 用于剔除顶部/底部页面 UI 文本。"""
@@ -153,6 +155,12 @@ class ContentAssembler:
         self._logger.log("content_assembler", "start",
                          f"开始组装: {len(self._all_tracked)}跟踪行, "
                          f"{len(self._all_new_lines)}新行, {len(self._gaps)}缺口")
+        if self._chat_enabled:
+            self._all_tracked, nicknames, revisits = layout_tracks(self._all_tracked)
+            if nicknames or revisits:
+                self._logger.log("content_assembler", "layout_roles",
+                                 f"识别昵称 {nicknames} 行，重挂回访 {revisits} 行",
+                                 extra={"nicknames": nicknames, "revisits": revisits})
 
         # 内容带外过滤(最早入口): 预热期 ROI 尚未收敛, 顶部"搜索"/"NEW"等页面
         # UI 也会被 OCR 成行; 之后 ROI 收紧到消息内容带, 这些行仍留在跟踪结果里。
@@ -195,6 +203,7 @@ class ContentAssembler:
                              f"App界面装饰过滤: 剔除{len(chrome_dropped)}条"
                              f"横幅/卡片/输入框文案",
                              extra={"dropped": len(chrome_dropped),
+                                    "reason": "panel_with_ui_copy",
                                     "texts": chrome_dropped})
 
         # 框外居中行过滤(气泡布局已知时): 平台提示没有气泡框, 关键词表覆盖

@@ -15,6 +15,7 @@ import bisect
 import json
 import re
 import unicodedata
+from collections import Counter, defaultdict, deque
 from typing import List, Optional
 
 from src.audio.ocr_voice_scanner import parse_duration_seconds
@@ -22,6 +23,7 @@ from src.bubble_merger import STAMP_RE, classify_side, classify_side_line
 from src.data_types import TrackedLine
 from src.utils.behavior_logger import BehaviorLogger
 from src.utils.text_utils import text_similarity
+from src.visual.chat_layout import clock_message_ids
 
 # 编辑距离截断长度(text_utils.levenshtein_distance 内部截断到200)。
 # 长度下界剪枝依赖 ED >= |len1-len2|, 截断后该下界不再成立, 涉及截断的行
@@ -47,11 +49,6 @@ _DATE_DIVIDER_RE = re.compile(
     r"|^\d{1,2}[-/.]\d{1,2}(?:[-/.]\d{2,4})?$"
 )
 _ONLINE_STATUS = {"在线", "离线"}
-
-# 尾随聊天时间戳: OCR 常把消息与其下方的小号时间戳识别为一个文本块
-# ("口令核实成功20:17"/"可以20:21"), 剥离后才是消息正文; 完整的时间戳行
-# 由 STAMP_RE 在更早的分支分离, 不受影响。
-_TRAILING_STAMP_RE = re.compile(r"\d{1,2}:\d{2}(?:\.\d+)?\s*√?\s*$")
 
 # LLM输出行前缀: "- 05:55 [发] ：内容" / "- 05:55 ：内容" / "- +12s [收] ：内容"
 _LLM_TIME_RE = re.compile(
@@ -108,6 +105,31 @@ def _variant_key(text: str) -> str:
     s = unicodedata.normalize("NFKC", text or "")
     s = re.sub(r"[\s\W_]+", "", s, flags=re.UNICODE)
     return s.lower()
+
+
+def _repeated_visual_messages(tracked_lines):
+    """Identify equal text with independent locations visible in one frame."""
+    by_text = defaultdict(list)
+    for track in tracked_lines:
+        if track.observations and (key := _variant_key(track.text)):
+            by_text[key].append(track)
+    repeated = {}
+    for key, tracks in by_text.items():
+        if len(tracks) < 2:
+            continue
+        by_frame = defaultdict(list)
+        for track in tracks:
+            for row in track.observations:
+                if row.frame_id > 0 and _variant_key(row.text) == key:
+                    by_frame[row.frame_id].append((track.line_id, row.bbox))
+        if any(
+            ida != idb and (a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1])
+            for rows in by_frame.values()
+            for i, (ida, a) in enumerate(rows)
+            for idb, b in rows[i + 1:]
+        ):
+            repeated[key] = sorted(tracks, key=lambda t: (t.first_timestamp, _pos(t)[1]))
+    return repeated
 
 
 def _digit_anchor(text: str) -> str:
@@ -202,7 +224,7 @@ def _is_chat_stamp(line: TrackedLine, roi_w: int, roi_h: int) -> bool:
 
 
 def _build_stamp_index(tracked_lines: List[TrackedLine],
-                       roi_w: int = 0, roi_h: int = 0):
+                       roi_w: int = 0, roi_h: int = 0, clock_messages=()):
     """收集并排序聊天时间戳行, 供二分最近时间匹配使用
 
     只采信"消息列表区域内、水平居中"的时间分隔条(_is_chat_stamp), 排除
@@ -211,6 +233,7 @@ def _build_stamp_index(tracked_lines: List[TrackedLine],
     stamps = [
         l for l in tracked_lines
         if (l.text or "").strip() and STAMP_RE.fullmatch((l.text or "").strip())
+        and l.line_id not in clock_messages
         and _is_chat_stamp(l, roi_w, roi_h)
     ]
     stamps_sorted = sorted(stamps, key=lambda s: (s.first_timestamp, _pos(s)[1]))
@@ -345,6 +368,7 @@ class LlmClient:
         self._time_fallback: bool = chat_cfg.get("time_fallback", True)
         self._frame_provider = None      # 气泡像素颜色判定用帧提供器(流水线注入)
         self._bubble_provider = None     # 气泡框方向提示(流水线注入)
+        self._bubble_frame_provider = None
         self._logger = logger
 
     def set_roi_width(self, width: int) -> None:
@@ -396,6 +420,13 @@ class LlmClient:
                                       self._frame_provider)
         return classify_side(line, self._roi_width, self._center_margin, True)
 
+    def set_bubble_frame_provider(self, provider) -> None:
+        self._bubble_frame_provider = provider
+
+    def _clock_message_ids(self, tracked_lines):
+        provider = getattr(self, "_bubble_frame_provider", None) if self._chat_enabled else None
+        return clock_message_ids(tracked_lines, provider, self._roi_width)
+
     @property
     def enabled(self) -> bool:
         return self._enabled and bool(self._api_key)
@@ -438,15 +469,16 @@ class LlmClient:
         OCR切成多行/多次观测(换行截断、滚动半屏、气泡过长), 需要按
         时间接近 + 方向一致 + 内容衔接 合并还原。
         """
+        clock_messages = self._clock_message_ids(tracked_lines)
         stamps_sorted, stamps_ts = _build_stamp_index(
-            tracked_lines, self._roi_width, self._roi_height)
+            tracked_lines, self._roi_width, self._roi_height, clock_messages)
         lines_text = []
         for line in sorted(tracked_lines,
                            key=lambda x: (x.first_timestamp, _pos(x)[1])):
             text = (line.text or "").strip()
             if not text:
                 continue
-            if STAMP_RE.fullmatch(text):
+            if STAMP_RE.fullmatch(text) and line.line_id not in clock_messages:
                 continue  # 时间戳行不进正文
             # 语音气泡内的时长标签(如 6"…): 不是聊天消息, 不进 prompt,
             # 避免LLM将其原样输出为消息行
@@ -496,7 +528,8 @@ class LlmClient:
    输入行已经带有 [发]/[收] 标记时, 必须原样沿用该标记, 严禁根据内容语义
    或文字位置重新判断、互换方向; 只有输入行没有标记时才输出无标记行
    消息内部若含字面 \\n, 原样保留(表示气泡内换行)
-3. 滚动回看造成的重复内容只保留一次
+3. 滚动回看的同一消息只保留一次。同屏不同位置的等文消息按输入顺序逐条保留，
+   同一分钟内可以有多条内容相同的消息。
 4. 明显OCR错字/乱码, 仅在上下文可确定时纠正; 其余严格保留原文
 5. 系统通知/无方向文本(如"您已添加了对方"、居中提示)不加收发标记: - 聊天时间 ：内容
 6. 独立界面元素不要合并, 各自成行: 昵称与在线状态(如"资金专员★"与"在线")、
@@ -594,21 +627,33 @@ class LlmClient:
           的独立行(短回复/系统通知/界面元素等)原样保留。
         """
         # 权威行: 几何合并后的非时间戳正文
+        clock_messages = self._clock_message_ids(tracked_lines)
         authority = [
             (l.text.strip(), l) for l in tracked_lines
             if (l.text or "").strip()
-            and not STAMP_RE.fullmatch((l.text or "").strip())
+            and (l.line_id in clock_messages or not STAMP_RE.fullmatch(l.text.strip()))
         ]
         if not authority:
             return
+        visual_replies = {key: deque(group) for key, group in _repeated_visual_messages(
+            [line for _, line in authority]).items()}
 
         stamps_sorted, stamps_ts = _build_stamp_index(
-            tracked_lines, self._roi_width, self._roi_height)
+            tracked_lines, self._roi_width, self._roi_height, clock_messages)
 
         def real_time(line: TrackedLine) -> str:
             """权威行对应的真实聊天时间(LLM改写的时间一律以它为准)"""
             st = _nearest_stamp(stamps_sorted, stamps_ts, line)
             return _stamp_text(st) if st is not None else f"+{line.first_timestamp:.0f}s"
+
+        def restore_authority(row, text, line):
+            side = self._classify_side(line)
+            parts = row[0].split()
+            mark = parts[-1] if parts and parts[-1] in ("[发]", "[收]") else ""
+            if side:
+                mark = f"[{side}]"
+            row[0] = " ".join(part for part in (real_time(line), mark) if part)
+            row[1] = text
 
         def best_authority(content: str):
             """内容上包含content的最长权威行 -> (text, line) 或 None
@@ -656,6 +701,14 @@ class LlmClient:
             head, content = row[0], row[1]
             if not content.strip():
                 continue
+            if (key := _variant_key(content)) in visual_replies:
+                instances = visual_replies[key]
+                if instances:
+                    instance = instances.popleft()
+                    restore_authority(row, instance.text.strip(), instance)
+                else:
+                    row[1] = None
+                continue
             hit = best_authority(content)
             if hit is None:
                 # 未被权威行覆盖的行(短回复"您好"/"确定"、LLM微调过标点的行、
@@ -684,13 +737,7 @@ class LlmClient:
             emitted.append([t, idx])
             # 时间以权威行真实时间为准; 收发标记优先用像素判定的权威方向
             # (LLM可能沿用了错误的方向标注), 无像素证据时保留LLM原值
-            auth_side = self._classify_side(line)
-            parts = head.split()
-            mark = parts[-1] if parts and parts[-1] in ("[发]", "[收]") else ""
-            if auth_side:
-                mark = f"[{auth_side}]"
-            row[0] = (real_time(line) + (" " + mark if mark else "")).strip()
-            row[1] = t
+            restore_authority(row, t, line)
 
         out_by_sec = [[] for _ in sections]
         for head, content, si in flat:
@@ -719,6 +766,21 @@ class LlmClient:
             # 确定性校验: 几何合并结果是权威基准, 把LLM拆散/重复/改时间的行
             # 还原为合并后的完整消息(拆行还原 + 滚动去重 + 时间校正)
             self._rejoin_llm_sections(result.get("sections", []), tracked_lines)
+            clocks = self._clock_message_ids(tracked_lines)
+            bodies = [line for line in tracked_lines
+                      if line.line_id in clocks or not STAMP_RE.fullmatch(line.text.strip())]
+            required = Counter({key: len(group) for key, group in _repeated_visual_messages(bodies).items()})
+            for line in bodies:
+                if line.line_id in clocks and _variant_key(line.text) not in required:
+                    required[_variant_key(line.text)] = 1
+            if required:
+                output = Counter(_variant_key(self._split_llm_line(row)[1])
+                                 for section in result.get("sections", [])
+                                 for row in (section.get("content") or "").splitlines())
+                if required - output:
+                    self._logger.log("llm_client", "missing_visual_messages",
+                                     "LLM输出遗漏经版面确认的正文，使用视觉组装结果")
+                    return self._assemble_without_llm(tracked_lines, gaps)
             result["llm_enhanced"] = True
             return result
         except (KeyError, json.JSONDecodeError) as e:
@@ -743,8 +805,10 @@ class LlmClient:
           时间戳匹配由"全量扫描 O(n×m)"降为"排序+二分 O(n log m)"。
         """
         # 预收集时间戳行(用于消息时间关联), 排序后二分查找最近时间戳
+        clock_messages = self._clock_message_ids(tracked_lines)
+        visual_replies = _repeated_visual_messages(tracked_lines)
         stamps_sorted, stamps_ts = _build_stamp_index(
-            tracked_lines, self._roi_width, self._roi_height)
+            tracked_lines, self._roi_width, self._roi_height, clock_messages)
 
         def fmt_line(line: TrackedLine, text: str) -> str:
             """生成 "- 时间 [发] ：内容" 格式行"""
@@ -827,14 +891,10 @@ class LlmClient:
             if not text:
                 continue
             # 时间戳分离: "23:53" / "00:00√" → 段落时间标记
-            if STAMP_RE.fullmatch(text):
-                current_stamps.append(text)
+            if STAMP_RE.fullmatch(text) and line.line_id not in clock_messages:
+                if _is_chat_stamp(line, self._roi_width, self._roi_height):
+                    current_stamps.append(text)
                 continue
-            # 尾随时间戳剥离(兜底, 与pipeline清洗一致): OCR常把消息与其下方的
-            # 小号时间戳识别为一个文本块("口令核实成功20:17"), 剥离后才是正文
-            text2 = _TRAILING_STAMP_RE.sub("", text).strip()
-            if text2:
-                text = text2
             # 语音气泡内的时长标签(如 6"…): 不是聊天消息, 与 pipeline 上游
             # 清洗同口径剔除, 否则会以正文行形态混入聊天面板
             # / Duration label inside a voice bubble (e.g. 6"…): not a chat
@@ -852,7 +912,7 @@ class LlmClient:
             # Short replies are keyed by tracked-bubble identity, not by text.
             is_short_reply = (len(text) <= _SHORT_REPLY_MAX_LEN
                               and bool(self._classify_side(line)))
-            if (not is_short_reply
+            if (not is_short_reply and _variant_key(text) not in visual_replies
                     and any(text_similarity(text, seen) > 0.95
                             for seen in seen_index.similar_candidates(text, 0.95))):
                 continue

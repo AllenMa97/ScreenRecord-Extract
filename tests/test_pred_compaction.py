@@ -172,6 +172,7 @@ def test_ocr_conf_filter():
     from src.pipeline import ExtractionPipeline
     pipe = ExtractionPipeline.__new__(ExtractionPipeline)
     pipe._ocr_min_conf = 0.85
+    pipe._ocr_short_conf = pipe._ocr_min_conf
     pipe._scroll_conf = 0.65
 
     lines = [

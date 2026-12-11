@@ -7,9 +7,8 @@
 录屏视频里用户会在聊天界面与"非聊天界面"之间来回切换。非聊天界面包括两类:
   1. **全屏查看器**: 点开聊天里的转账回单/截图图片后全屏查看的那几帧;
   2. **独立页面**: 设置页(关于手机)、银行 App、小程序页等。
-这些界面的文字会被 OCR 当成聊天消息, 污染正文(如"交易明细查询""设备名称"
-"转账回单")。本模块在**帧级**判定当前 ROI 是不是聊天界面, 非聊天帧的 OCR 行
-整帧丢弃, 从入口处把非聊天内容挡在正文之外。
+这些页面的文字可能混入聊天正文。背景统计用于记录页面候选；
+查看器过滤依赖明确的页面标题与控件。
 
 算法 / Algorithm (纯启发式, CPU-friendly, 确定性)
 -----------------------------------------------
@@ -43,16 +42,12 @@
 roi.chat_wall_ratio 调整; 若换设备后墙纸明显偏亮/偏暗, 可相应调整本模块的
 WALL_MIN_VALUE / WALL_MAX_VALUE。
 
-安全性 / Safety
---------------
-判据只用于**丢弃**非聊天帧的行, 不做任何内容改写; 且跟踪侧对同一行有多帧投票,
-某行只要在任一聊天帧出现过就能建行, 因此个别帧的误判(边界过渡帧)不会丢内容,
-只会丢掉"始终只出现在非聊天界面"的行。检测器不可用时(无 cv2)保守返回聊天
-界面(不丢内容)。
+背景统计的返回值描述图像候选类型。调用方根据页面证据决定是否过滤 OCR 行。
 """
 
 from __future__ import annotations
 
+import re
 from typing import Tuple
 
 import numpy as np
@@ -76,6 +71,58 @@ PLAIN_NEUTRAL_TOL = 8       # 中性色判定容差(与墙纸同口径) / neutra
 PLAIN_NEUTRAL_MIN_RATIO = 0.65   # 中性色占比 >= 此值才考虑"纯平页" / neutral dominance
 PLAIN_BG_BAND = 10          # 亮度窄带半宽(px) / brightness band half-width
 PLAIN_FLAT_MIN_RATIO = 0.85 # 窄带内像素占比 >= 此值 → 纯平(非图片) / flatness
+
+_VIEWER_TITLES = frozenset(("图片预览", "照片预览", "位置预览", "地图预览"))
+_BACK_MARKS = frozenset(("<", "‹", "〈", "❮", "←", "返回"))
+_COMPOSER_LABELS = frozenset(("输入消息", "发送消息", "typeamessage", "message"))
+_STATUS_LINE = re.compile(r"(?:\d{1,2}:\d{2}|(?:[45]G)?\d{1,3}%|[45]G)", re.I)
+_CHAT_DIVIDER = re.compile(r"(?:今天|昨天)?\d{1,2}:\d{2}")
+_VIEWER_COUNTER = re.compile(r"[1-9]\d*/[1-9]\d*")
+GALLERY_VIEWER = "相册查看器"
+
+
+def viewer_page_title(lines, roi_width: int, *, plain_candidate: bool = False,
+                      preceding_gallery_texts=()) -> str:
+    """Recognize a viewer header corroborated by a control or empty page."""
+    if roi_width <= 0:
+        return ""
+    visible = sorted(
+        ((re.sub(r"\s+", "", line.text or ""), line.bbox) for line in lines if line.bbox),
+        key=lambda row: (row[1][1], row[1][0]),
+    )
+    if any(text.casefold() in _COMPOSER_LABELS for text, _ in visible):
+        return ""
+    headings = [(text, box) for text, box in visible
+                if text and text not in _BACK_MARKS and not _STATUS_LINE.fullmatch(text)]
+    if not headings:
+        return ""
+    if any(_CHAT_DIVIDER.fullmatch(text)
+           and box[0] <= roi_width / 2 <= box[2] for text, box in visible):
+        return ""
+    centered = [(text, box) for text, box in headings if box[0] <= roi_width / 2 <= box[2]]
+    if centered:
+        counter, counter_box = centered[0]
+        if _VIEWER_COUNTER.fullmatch(counter) and any(box[1] >= counter_box[3] for _, box in headings):
+            current, total = map(int, counter.split("/"))
+            if current <= total:
+                return GALLERY_VIEWER
+    if preceding_gallery_texts:
+        previous = {re.sub(r"\s+", "", value) for value in preceding_gallery_texts}
+        shared = {text for text, _ in headings if text in previous and not _VIEWER_COUNTER.fullmatch(text)}
+        # Keep the viewer on a nearby OCR frame when its controls disappear
+        # and the centered page heading plus another document row persist.
+        if any(any(text in shared and other != text for other in shared) for text, _ in centered):
+            return GALLERY_VIEWER
+    title, (left, top, right, bottom) = headings[0]
+    if title not in _VIEWER_TITLES or not left <= roi_width / 2 <= right:
+        return ""
+    back = any(text in _BACK_MARKS and box[2] <= left and box[1] < bottom and box[3] > top
+               for text, box in visible)
+    image_counter = title in ("图片预览", "照片预览") and any(
+        _VIEWER_COUNTER.fullmatch(text) and box[1] >= bottom for text, box in visible
+    )
+    title_only_page = plain_candidate and len(headings) == 1
+    return title if back or image_counter or title_only_page else ""
 
 
 def wallpaper_ratio(roi_bgr: np.ndarray) -> float:

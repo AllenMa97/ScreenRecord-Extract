@@ -310,7 +310,7 @@ class OcrClient:
             self._logger.log("ocr_client", "local_http_error",
                              f"本地OCR调用失败 / local OCR failed: {e}",
                              frame_id=frame_id)
-            return []
+            raise
         finally:
             try:
                 os.remove(path)
@@ -348,7 +348,7 @@ class OcrClient:
             self._logger.log("ocr_client", "local_http_error",
                              f"内存OCR调用失败 / mem OCR failed: {e}",
                              frame_id=frame_id)
-            return []
+            raise
 
         results = data.get("results") if isinstance(data, dict) else None
         if not isinstance(results, list) or not results:
@@ -651,7 +651,7 @@ class OcrClient:
         except Exception as e:
             self._logger.log("ocr_client", "local_http_error",
                              f"本地OCR批量调用失败 / batch OCR failed: {e}")
-            return out
+            raise
         finally:
             for p in paths:
                 try:
@@ -727,7 +727,7 @@ class OcrClient:
         except Exception as e:
             self._logger.log("ocr_client", "local_http_error",
                              f"内存OCR批量调用失败 / mem batch OCR failed: {e}")
-            return out
+            raise
 
         results = data.get("results") if isinstance(data, dict) else None
         if not isinstance(results, list):

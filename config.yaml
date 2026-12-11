@@ -56,13 +56,9 @@ audio:
                                      # adjacent distinct voice messages → recall loss;
                                      # too small fragments one message. 1.2 matches count.
   match_gap_s: 1.5                   # 气泡时刻↔音频段 配对最大时间容差(秒)
-  order_align: auto                  # 配对策略 / pairing strategy:
-                                     #   auto(默认) 命中"预置静态聊天+音频叠加播放"场景时
-                                     #     改走**内容顺序对齐**(第 k 段音频 ↔ 聊天顺序第 k 条
-                                     #     气泡), 方向取气泡屏幕位置; 其它场景仍按时间就近配对。
-                                     #   on  强制顺序对齐; off 关闭(始终按时间配对)。
-                                     # auto: fall back to content-order alignment for
-                                     # pre-populated static-chat + overlaid-audio recordings.
+  order_align: auto                  # auto: 播放状态证据 / playback state evidence
+                                     # auto: 保留转写，证据不足时发收方向留空。
+                                     # on: 旧顺序配对; off: 旧时间配对。
   inject_chat: true                  # 是否把语音消息行注入聊天段落content / inject voice lines
 
 sampling:
@@ -339,16 +335,10 @@ roi:
   structural_panel_rows: 30         # 上下纯色面板最少行数
   structural_max_ratio: 0.92        # 纯色底判据给出的带若覆盖超过此比例视为判据失效
   # 聊天/非聊天界面分离 / Chat vs non-chat scene separation
-  # 帧级判定当前ROI是否聊天界面: 非聊天帧(点开回单/截图后的全屏查看器、银行页、
-  # 设置页、小程序页等)的OCR行整帧丢弃, 从入口挡住非聊天内容污染正文。
-  # 判据: 聊天墙纸占比(中性浅色像素占比) >= chat_wall_ratio → 聊天界面; 否则
-  # 非聊天(整屏近白文档/回单/深色页面)。跟踪侧多帧投票, 单帧误判不丢内容。
-  # Frame-level chat-scene gate: non-chat frames' OCR lines are dropped wholesale;
-  # judged by the wallpaper ratio (neutral light pixels) >= chat_wall_ratio = chat;
-  # otherwise non-chat (near-white document/receipt/dark page). Multi-frame voting
-  # makes single-frame misjudgement harmless. 0=disabled.
+  # 仅在查看器或金融页面证据成立时丢弃整帧文字。浅色墙纸和平坦背景只用于诊断。
+  # Drop confirmed viewer/financial pages. Background statistics only inform diagnostics.
   chat_scene_filter: true
-  chat_wall_ratio: 0.35             # 墙纸占比阈值 / wallpaper-ratio threshold
+  chat_wall_ratio: 0.35             # 背景候选诊断用 / diagnostic wallpaper ratio
 
 blur:
   # 双证据模糊检测: 拉普拉斯(弱证据) AND 梯度方向熵(强证据) 才判模糊
@@ -511,10 +501,10 @@ ocr:
   lang: "ch"                        # 语言(本地模式使用) / Language (local mode only)
   timeout: 30                       # API超时(秒) / API timeout (sec)
   # 滚动残影过滤: 滚动帧(帧间MAE>=静止阈值)OCR结果置信度更低, 低于此阈值的行丢弃,
-  # 并额外过滤日文假名/短中文碎片。静止帧用 min_confidence 保召回。
+  # 并额外过滤日文假名。短中文观测可给已跟踪的相同文本投票。
   # Scroll-garbage filtering: on scroll frames, OCR lines below this confidence
-  # are dropped (plus kana/short-Chinese-fragment rules); static frames use
-  # min_confidence.
+  # are dropped along with kana. Short Chinese observations can vote for
+  # existing tracks with matching text.
   scroll_confidence_threshold: 0.65  # 滚动帧低置信度过滤阈值 / Scroll-frame confidence threshold
   # OCR行级最低置信度(所有帧生效): 早期按"真实正文>=0.95"的假设取 0.85, 但对
   # 432x960 微信风格界面逐行实测发现**真实正文的置信度随长度下降**: 长句 0.93~0.99,
