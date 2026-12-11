@@ -150,9 +150,11 @@ def _green_mask(bgr: np.ndarray) -> np.ndarray:
 
 def _white_mask(bgr: np.ndarray) -> np.ndarray:
     """白色寻址掩码: 各通道都是近白(>WHITE_LOW)且彼此接近(低饱和, 通道差值小)。"""
-    arr = bgr.astype(np.int16)
-    mn = arr.min(axis=2)
-    mx = arr.max(axis=2)
+    channels = cv2.split(bgr)
+    mn = mx = channels[0]
+    for channel in channels[1:]:
+        mn = cv2.min(mn, channel)
+        mx = cv2.max(mx, channel)
     near_white = mn > WHITE_LOW            # 各通道均高于阈值(含纯白 255)
     low_sat = (mx - mn) < WHITE_SPREAD     # 通道间最大差小 = 低饱和
     return ((near_white & low_sat) * 255).astype(np.uint8)
@@ -197,14 +199,16 @@ def _background_mask(bgr: np.ndarray) -> np.ndarray:
     / Foreground mask via color distance to the estimated background, thresholded
     by Otsu (auto-adaptive) with a floor; color-agnostic.
     """
-    arr = bgr.astype(np.int16)
-    bg = _background_estimate(bgr)                             # (H, 3)
-    dev = np.abs(arr - bg[:, None, :]).max(axis=2)             # (H, W)
-    dev_u8 = np.clip(dev, 0, 255).astype(np.uint8)
-    thr, _ = cv2.threshold(dev_u8, 0, 255,
+    bg = _background_estimate(bgr).astype(np.uint8)
+    dev = np.zeros(bgr.shape[:2], dtype=np.uint8)
+    for index, channel in enumerate(cv2.split(bgr)):
+        row_bg = bg[:, index, None]
+        # 先取大值再减小值，uint8 中也能精确计算绝对色差。
+        diff = np.maximum(channel, row_bg) - np.minimum(channel, row_bg)
+        np.maximum(dev, diff, out=dev)
+    thr, _ = cv2.threshold(dev, 0, 255,
                            cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    thr = int(max(thr, BG_DIFF_FLOOR))
-    mask = ((dev > thr) * 255).astype(np.uint8)
+    _, mask = cv2.threshold(dev, max(thr, BG_DIFF_FLOOR), 255, cv2.THRESH_BINARY)
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)    # 去散噪
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)   # 补内部小洞
